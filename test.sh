@@ -630,6 +630,111 @@ test_commit_keeps_a_commit_when_push_fails() {
     pass
 }
 
+push_remote_change() {
+    local base="$1"
+    local file="$2"
+    local content="$3"
+    local updater="$base/updater"
+
+    if [[ ! -d "$updater" ]]; then
+        git clone -q "$base/remote.git" "$updater"
+        git -C "$updater" config user.name "Agentsmd Test"
+        git -C "$updater" config user.email "agentsmd-test@example.com"
+    fi
+    printf '%s\n' "$content" >"$updater/$file"
+    git -C "$updater" add "$file"
+    git -C "$updater" commit -qm "Remote update"
+    git -C "$updater" push -q origin main
+}
+
+test_pull_previews_and_fast_forwards() {
+    local home
+    local base="$TEST_ROOT/pull-success"
+    local checkout="$base/checkout"
+    local before
+    local output
+
+    CURRENT_TEST="pull previews incoming changes and fast-forwards after approval"
+    home="$(new_commit_home pull-success)"
+
+    output="$(HOME="$home" "$AGENTSMD" pull </dev/null)"
+    assert_contains "$output" "No changes. Nothing new on origin/main."
+
+    push_remote_change "$base" AGENTS.shared.md "remote shared instructions"
+    before="$(git -C "$checkout" rev-parse HEAD)"
+
+    output="$(printf 'no\n' | HOME="$home" "$AGENTSMD" pull)"
+    assert_contains "$output" "+remote shared instructions"
+    assert_contains "$output" "Pull cancelled. No files were changed."
+    [[ "$(git -C "$checkout" rev-parse HEAD)" == "$before" ]] || \
+        fail "cancelled pull moved the checkout"
+
+    output="$(printf 'yes\n' | HOME="$home" "$AGENTSMD" pull)"
+    assert_contains "$output" "Pulled 1 commit(s)."
+    [[ "$(<"$checkout/AGENTS.shared.md")" == "remote shared instructions" ]] || \
+        fail "pull did not update the shared source"
+
+    pass
+}
+
+test_pull_protects_conflicting_local_edits() {
+    local home
+    local base="$TEST_ROOT/pull-dirty"
+    local checkout="$base/checkout"
+    local output
+    local status
+
+    CURRENT_TEST="pull stops only when local edits overlap incoming changes"
+    home="$(new_commit_home pull-dirty)"
+    printf 'local edit\n' >"$checkout/AGENTS.shared.md"
+
+    push_remote_change "$base" other.md "remote other instructions"
+    output="$(printf 'yes\n' | HOME="$home" "$AGENTSMD" pull)"
+    assert_contains "$output" "Pulled 1 commit(s)."
+    [[ "$(<"$checkout/AGENTS.shared.md")" == "local edit" ]] || \
+        fail "pull changed the local edit"
+
+    push_remote_change "$base" AGENTS.shared.md "remote shared instructions"
+    set +e
+    output="$(printf 'yes\n' | HOME="$home" "$AGENTSMD" pull 2>&1)"
+    status=$?
+    set -e
+    [[ "$status" -eq 1 ]] || fail "overlapping pull did not exit 1"
+    assert_contains "$output" "local edits and incoming commits both change"
+    [[ "$(<"$checkout/AGENTS.shared.md")" == "local edit" ]] || \
+        fail "refused pull changed the local edit"
+
+    pass
+}
+
+test_pull_refuses_diverged_checkout() {
+    local home
+    local base="$TEST_ROOT/pull-diverged"
+    local checkout="$base/checkout"
+    local before
+    local output
+    local status
+
+    CURRENT_TEST="pull refuses a diverged checkout"
+    home="$(new_commit_home pull-diverged)"
+    printf 'local commit\n' >"$checkout/other.md"
+    git -C "$checkout" add other.md
+    git -C "$checkout" commit -qm "Local commit"
+    before="$(git -C "$checkout" rev-parse HEAD)"
+    push_remote_change "$base" AGENTS.shared.md "remote shared instructions"
+
+    set +e
+    output="$(printf 'yes\n' | HOME="$home" "$AGENTSMD" pull 2>&1)"
+    status=$?
+    set -e
+    [[ "$status" -eq 1 ]] || fail "diverged pull did not exit 1"
+    assert_contains "$output" "has diverged from origin/main"
+    [[ "$(git -C "$checkout" rev-parse HEAD)" == "$before" ]] || \
+        fail "diverged pull moved the checkout"
+
+    pass
+}
+
 test_generated_output_is_self_describing() {
     local home
     local expected
@@ -1756,7 +1861,7 @@ test_status_summarizes_service_state() {
     pass
 }
 
-printf '1..40\n'
+printf '1..43\n'
 test_code_opens_overridden_sources_and_skills_once
 test_code_uses_repository_backed_shared_source
 test_code_rejects_missing_inputs
@@ -1772,6 +1877,9 @@ test_commit_treats_configured_paths_literally
 test_commit_refuses_to_push_existing_commits
 test_commit_refuses_a_behind_checkout
 test_commit_keeps_a_commit_when_push_fails
+test_pull_previews_and_fast_forwards
+test_pull_protects_conflicting_local_edits
+test_pull_refuses_diverged_checkout
 test_generated_output_is_self_describing
 test_generated_output_handles_missing_final_newlines
 test_generated_output_names_configured_repository

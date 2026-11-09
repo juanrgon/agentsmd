@@ -40,6 +40,11 @@ OUTPUT_PERMISSION_CHANGE=0
 OUTPUT_MODE=""
 OUTPUT_BACKUP_FILE=""
 OUTPUT_BACKUP_KEEP=20
+SHARED_BRANCH=""
+SHARED_REMOTE=""
+SHARED_REMOTE_REF=""
+SHARED_AHEAD=0
+SHARED_BEHIND=0
 HARNESS_NAMES=("Copilot" "Claude" "Codex" "Pi")
 HARNESS_PATHS=(
     "$HOME/.copilot/copilot-instructions.md"
@@ -95,6 +100,7 @@ Commands:
   code         Open the editable sources and canonical skills in VS Code
   build        Show the proposed AGENTS.md diff and apply it after approval
   commit       Review, commit, and push shared-source changes
+  pull         Review and fast-forward to the latest shared-source changes
   install      Create or repair the shared-source and harness links
   self-update  Update the agentsmd command itself
   service      Manage automatic background builds on macOS
@@ -159,8 +165,8 @@ Optional environment variables:
   AGENTSMD_UPDATE_URL   Override the self-update download URL
   XDG_CACHE_HOME        Override the default backup directory
 
-The commit and self-update commands make network requests. No other command
-pulls, pushes, or commits.
+The commit, pull, and self-update commands make network requests. No other
+command pulls, pushes, or commits.
 EOF
 }
 
@@ -1288,14 +1294,80 @@ command_commit_check() {
     return "$source_state"
 }
 
+# Fetches the checkout's current branch and records how it compares with its
+# remote in the SHARED_* globals.
+fetch_shared_branch() {
+    local counts
+
+    SHARED_BRANCH="$(git -C "$CONFIG_SHARED_CHECKOUT" symbolic-ref --quiet --short HEAD 2>/dev/null || true)"
+    [[ -n "$SHARED_BRANCH" ]] || die "configured shared checkout is in detached HEAD state"
+    SHARED_REMOTE="$(configured_remote_name "$CONFIG_SHARED_CHECKOUT" || true)"
+    [[ -n "$SHARED_REMOTE" ]] || die "configured shared checkout has no matching remote"
+
+    if ! git -C "$CONFIG_SHARED_CHECKOUT" fetch --quiet "$SHARED_REMOTE" "$SHARED_BRANCH"; then
+        die "could not fetch $SHARED_REMOTE/$SHARED_BRANCH"
+    fi
+    SHARED_REMOTE_REF="refs/remotes/$SHARED_REMOTE/$SHARED_BRANCH"
+    if ! git -C "$CONFIG_SHARED_CHECKOUT" show-ref --verify --quiet "$SHARED_REMOTE_REF"; then
+        die "remote branch does not exist: $SHARED_REMOTE/$SHARED_BRANCH"
+    fi
+
+    counts="$(git -C "$CONFIG_SHARED_CHECKOUT" rev-list \
+        --left-right --count "HEAD...$SHARED_REMOTE_REF")"
+    SHARED_AHEAD="${counts%%[[:space:]]*}"
+    SHARED_BEHIND="${counts##*[[:space:]]}"
+}
+
+command_pull() {
+    local planned_head
+
+    validate_configured_shared_source
+    fetch_shared_branch
+
+    if [[ "$SHARED_AHEAD" -gt 0 && "$SHARED_BEHIND" -gt 0 ]]; then
+        die "configured shared checkout has diverged from $SHARED_REMOTE/$SHARED_BRANCH"
+    fi
+    if [[ "$SHARED_BEHIND" -eq 0 ]]; then
+        printf 'No changes. Nothing new on %s/%s.\n' "$SHARED_REMOTE" "$SHARED_BRANCH"
+        return
+    fi
+
+    # Other commits can land under local edits, so only stop when the incoming
+    # commits also change the shared source itself.
+    if configured_source_has_changes && \
+       ! git -C "$CONFIG_SHARED_CHECKOUT" --literal-pathspecs diff --quiet \
+           HEAD "$SHARED_REMOTE_REF" -- "$CONFIG_SHARED_PATH"; then
+        die "local edits and incoming commits both change $(display_path "$CONFIG_SHARED_TARGET"); move your edits aside, pull, then reapply them"
+    fi
+
+    planned_head="$(git -C "$CONFIG_SHARED_CHECKOUT" rev-parse HEAD)"
+
+    printf 'agentsmd will perform the following actions:\n\n'
+    printf '  fast-forward branch %s by %s commit(s) from %s\n' \
+        "$SHARED_BRANCH" "$SHARED_BEHIND" "$SHARED_REMOTE"
+    printf '\nRepository: %s\n' "$(display_path "$CONFIG_SHARED_CHECKOUT")"
+    printf '\nIncoming changes:\n\n'
+    git -C "$CONFIG_SHARED_CHECKOUT" --no-pager diff --no-ext-diff --text \
+        HEAD "$SHARED_REMOTE_REF"
+
+    if ! confirm_apply; then
+        printf '\nPull cancelled. No files were changed.\n'
+        return
+    fi
+
+    if [[ "$(git -C "$CONFIG_SHARED_CHECKOUT" rev-parse HEAD)" != "$planned_head" ]]; then
+        die "repository HEAD changed while awaiting approval; run $PROGRAM_NAME pull again"
+    fi
+    if ! git -C "$CONFIG_SHARED_CHECKOUT" merge --quiet --ff-only "$SHARED_REMOTE_REF"; then
+        die "could not fast-forward the configured shared checkout"
+    fi
+
+    printf '\nPulled %s commit(s).\n' "$SHARED_BEHIND"
+    printf 'Run "%s build" to apply them, unless the service is running.\n' "$PROGRAM_NAME"
+}
+
 command_commit() {
     local option="${1:-}"
-    local remote
-    local branch
-    local remote_ref
-    local counts
-    local ahead
-    local behind
     local planned_head
     local planned_diff_hash
     local commit_message
@@ -1330,31 +1402,15 @@ command_commit() {
         die "could not inspect the configured shared source"
     fi
 
-    branch="$(git -C "$CONFIG_SHARED_CHECKOUT" symbolic-ref --quiet --short HEAD 2>/dev/null || true)"
-    [[ -n "$branch" ]] || die "configured shared checkout is in detached HEAD state"
-    remote="$(configured_remote_name "$CONFIG_SHARED_CHECKOUT" || true)"
-    [[ -n "$remote" ]] || die "configured shared checkout has no matching remote"
-
-    if ! git -C "$CONFIG_SHARED_CHECKOUT" fetch --quiet "$remote" "$branch"; then
-        die "could not fetch $remote/$branch before committing"
+    fetch_shared_branch
+    if [[ "$SHARED_AHEAD" -gt 0 && "$SHARED_BEHIND" -gt 0 ]]; then
+        die "configured shared checkout has diverged from $SHARED_REMOTE/$SHARED_BRANCH"
     fi
-    remote_ref="refs/remotes/$remote/$branch"
-    if ! git -C "$CONFIG_SHARED_CHECKOUT" show-ref --verify --quiet "$remote_ref"; then
-        die "remote branch does not exist: $remote/$branch"
-    fi
-
-    counts="$(git -C "$CONFIG_SHARED_CHECKOUT" rev-list \
-        --left-right --count "HEAD...$remote_ref")"
-    ahead="${counts%%[[:space:]]*}"
-    behind="${counts##*[[:space:]]}"
-    if [[ "$ahead" -gt 0 && "$behind" -gt 0 ]]; then
-        die "configured shared checkout has diverged from $remote/$branch"
-    fi
-    if [[ "$ahead" -gt 0 ]]; then
+    if [[ "$SHARED_AHEAD" -gt 0 ]]; then
         die "configured shared checkout has unpushed commits; refusing to push them"
     fi
-    if [[ "$behind" -gt 0 ]]; then
-        die "configured shared checkout is behind $remote/$branch; update it first"
+    if [[ "$SHARED_BEHIND" -gt 0 ]]; then
+        die "configured shared checkout is behind $SHARED_REMOTE/$SHARED_BRANCH; update it first with $PROGRAM_NAME pull"
     fi
 
     planned_head="$(git -C "$CONFIG_SHARED_CHECKOUT" rev-parse HEAD)"
@@ -1363,7 +1419,7 @@ command_commit() {
 
     printf 'agentsmd will perform the following actions:\n\n'
     printf '  commit only %s\n' "$(display_path "$CONFIG_SHARED_TARGET")"
-    printf '  push branch %s to %s\n' "$branch" "$remote"
+    printf '  push branch %s to %s\n' "$SHARED_BRANCH" "$SHARED_REMOTE"
     printf '\nRepository: %s\n' "$(display_path "$CONFIG_SHARED_CHECKOUT")"
     printf 'Commit:     %s\n' "$commit_message"
     printf '\nProposed source changes:\n\n'
@@ -1388,9 +1444,9 @@ command_commit() {
     commit_oid="$(git -C "$CONFIG_SHARED_CHECKOUT" rev-parse --short HEAD)"
 
     if ! git -C "$CONFIG_SHARED_CHECKOUT" push \
-        "$remote" "HEAD:refs/heads/$branch"; then
+        "$SHARED_REMOTE" "HEAD:refs/heads/$SHARED_BRANCH"; then
         printf 'error: committed %s locally, but the push to %s/%s failed\n' \
-            "$commit_oid" "$remote" "$branch" >&2
+            "$commit_oid" "$SHARED_REMOTE" "$SHARED_BRANCH" >&2
         return 1
     fi
 
@@ -2366,6 +2422,9 @@ main() {
             ;;
         commit)
             command_commit "${2:-}"
+            ;;
+        pull)
+            command_pull
             ;;
         install)
             command_install

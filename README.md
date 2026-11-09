@@ -21,6 +21,7 @@ agentsmd status
 agentsmd code
 agentsmd build
 agentsmd commit
+agentsmd pull
 agentsmd install
 agentsmd self-update
 agentsmd service install
@@ -104,6 +105,19 @@ It exits 0 when the configured source has uncommitted changes, 1 when it is
 clean, and 2 when configuration or the source checkout is unavailable. It
 writes nothing in every state and does not fetch or change files. Use
 `agentsmd status` for human-readable diagnostics.
+
+## Get shared changes from another computer
+
+```bash
+agentsmd pull
+```
+
+`pull` fetches the current branch, shows every incoming change, and
+fast-forwards the checkout after the full word `yes`. It refuses a checkout
+that has diverged from the remote. Local edits to other files stay in place.
+If local edits and incoming commits both change the shared source, it stops so
+you can move your edits aside first. Run `agentsmd build` afterward unless the
+background service is running.
 
 ## Update agentsmd
 
