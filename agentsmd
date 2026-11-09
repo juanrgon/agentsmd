@@ -618,14 +618,19 @@ validate_sources() {
 }
 
 command_code() {
+    local code_targets=("$SHARED_FILE" "$LOCAL_FILE")
+
     validate_sources || exit 1
-    if [[ ! -d "$SKILLS_DIR" || ! -r "$SKILLS_DIR" || ! -x "$SKILLS_DIR" ]]; then
-        die "canonical skills directory is missing or unreadable: $(display_path "$SKILLS_DIR")"
+    if [[ -d "$SKILLS_DIR" && -r "$SKILLS_DIR" && -x "$SKILLS_DIR" ]]; then
+        code_targets+=("$SKILLS_DIR")
+    else
+        printf 'warning: skipping missing or unreadable skills directory: %s\n' \
+            "$(display_path "$SKILLS_DIR")" >&2
     fi
     command -v code >/dev/null 2>&1 || \
         die "code is required to open the editable sources and canonical skills"
 
-    code "$SHARED_FILE" "$LOCAL_FILE" "$SKILLS_DIR"
+    code "${code_targets[@]}"
 }
 
 # The header is plain Markdown, not an HTML comment, because some harnesses

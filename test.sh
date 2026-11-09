@@ -190,7 +190,7 @@ test_code_rejects_missing_inputs() {
     local output
     local status
 
-    CURRENT_TEST="code reports missing editable sources and canonical skills"
+    CURRENT_TEST="code rejects missing sources and warns about missing skills"
     home="$(new_home code-missing-inputs)"
     mkdir -p "$home/.agents/skills"
     make_fake_code "$bin"
@@ -220,9 +220,13 @@ test_code_rejects_missing_inputs() {
     )"
     status=$?
     set -e
-    [[ "$status" -eq 1 ]] || fail "missing skills directory did not exit 1"
-    assert_contains "$output" "canonical skills directory is missing or unreadable: ~/.agents/skills"
-    [[ ! -e "$code_log" ]] || fail "code ran with a missing skills directory"
+    [[ "$status" -eq 0 ]] || fail "missing skills directory stopped the code command"
+    assert_contains "$output" "warning: skipping missing or unreadable skills directory: ~/.agents/skills"
+    assert_contains "$(<"$code_log")" "arg=$home/AGENTS.shared.md"
+    assert_contains "$(<"$code_log")" "arg=$home/AGENTS.local.md"
+    if grep -F "arg=$home/.agents/skills" "$code_log" >/dev/null; then
+        fail "code opened a missing skills directory"
+    fi
 
     pass
 }
