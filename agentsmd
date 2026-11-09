@@ -39,6 +39,7 @@ OUTPUT_CONTENT_CHANGE=0
 OUTPUT_PERMISSION_CHANGE=0
 OUTPUT_MODE=""
 OUTPUT_BACKUP_FILE=""
+OUTPUT_BACKUP_KEEP=20
 HARNESS_NAMES=("Copilot" "Claude" "Codex" "Pi")
 HARNESS_PATHS=(
     "$HOME/.copilot/copilot-instructions.md"
@@ -1075,6 +1076,34 @@ apply_output() {
     fi
 
     mv -f "$output_temp" "$OUTPUT_FILE"
+
+    if [[ -n "$OUTPUT_BACKUP_FILE" ]]; then
+        prune_output_backups
+    fi
+}
+
+# Timestamped names sort oldest first, so the glob order is the removal order.
+# A backup that cannot be removed must not fail the build that just succeeded.
+prune_output_backups() {
+    local prefix="$BACKUP_HOME/${OUTPUT_FILE#"$HOME"/}"
+    local backup
+    local backup_count=0
+    local remove_count
+
+    for backup in "$prefix".[0-9]*T*Z*.bak; do
+        if [[ -f "$backup" || -L "$backup" ]]; then
+            backup_count=$((backup_count + 1))
+        fi
+    done
+
+    remove_count=$((backup_count - OUTPUT_BACKUP_KEEP))
+    for backup in "$prefix".[0-9]*T*Z*.bak; do
+        [[ "$remove_count" -gt 0 ]] || break
+        if [[ -f "$backup" || -L "$backup" ]]; then
+            rm -f "$backup" || true
+            remove_count=$((remove_count - 1))
+        fi
+    done
 }
 
 command_service_run() {

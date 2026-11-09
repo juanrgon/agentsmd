@@ -848,6 +848,34 @@ test_unattended_build_replaces_output_safely() {
     pass
 }
 
+test_output_backups_are_limited() {
+    local home
+    local backups
+    local index
+    local newest
+
+    CURRENT_TEST="generated file backups keep only the newest twenty"
+    home="$(new_home backup-limit)"
+    backups="$home/.cache/agentsmd/backups"
+    run_service "$home" run >/dev/null
+    mkdir -p "$backups"
+    for ((index = 10; index < 35; index++)); do
+        printf 'old backup\n' >"$backups/AGENTS.md.20200101T0000${index}Z.bak"
+    done
+    printf 'changed shared instructions\n' >"$home/AGENTS.shared.md"
+
+    run_service "$home" run >/dev/null
+    [[ "$(find "$backups" -name 'AGENTS.md.*.bak' | wc -l | tr -d ' ')" == "20" ]] || \
+        fail "backups were not limited to twenty"
+    [[ ! -e "$backups/AGENTS.md.20200101T000010Z.bak" ]] || fail "oldest backup was kept"
+    [[ -e "$backups/AGENTS.md.20200101T000034Z.bak" ]] || fail "newest old backup was removed"
+    newest="$(find "$backups" -name 'AGENTS.md.*.bak' ! -name 'AGENTS.md.2020*' -print -quit)"
+    [[ -n "$newest" ]] || fail "the backup from this build was removed"
+    assert_contains "$(<"$newest")" "shared instructions"
+
+    pass
+}
+
 test_unattended_build_records_failure() {
     local home="$TEST_ROOT/failure/home"
     local output
@@ -1724,7 +1752,7 @@ test_status_summarizes_service_state() {
     pass
 }
 
-printf '1..39\n'
+printf '1..40\n'
 test_code_opens_overridden_sources_and_skills_once
 test_code_uses_repository_backed_shared_source
 test_code_rejects_missing_inputs
@@ -1746,6 +1774,7 @@ test_generated_output_names_configured_repository
 test_unattended_build_and_history
 test_unattended_build_replaces_output_safely
 test_unattended_build_records_failure
+test_output_backups_are_limited
 test_service_install_and_uninstall
 test_service_uses_custom_config_path
 test_service_status_and_doctor
