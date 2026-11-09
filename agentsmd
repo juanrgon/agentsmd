@@ -35,6 +35,17 @@ CONFIG_SHARED_PATH=""
 CONFIG_SHARED_CHECKOUT=""
 CONFIG_SHARED_TARGET=""
 CHECK_MODE=0
+OUTPUT_CONTENT_CHANGE=0
+OUTPUT_PERMISSION_CHANGE=0
+OUTPUT_MODE=""
+OUTPUT_BACKUP_FILE=""
+HARNESS_NAMES=("Copilot" "Claude" "Codex" "Pi")
+HARNESS_PATHS=(
+    "$HOME/.copilot/copilot-instructions.md"
+    "$HOME/.claude/CLAUDE.md"
+    "$HOME/.codex/AGENTS.md"
+    "$HOME/.pi/agent/AGENTS.md"
+)
 
 # Bash 3.2 treats an empty array as unset under `set -u`. Keep an empty
 # sentinel so cleanup is safe before the first temporary path is registered.
@@ -557,18 +568,12 @@ validate_service_paths() {
 
 is_harness_path() {
     local file_path="$1"
+    local harness_path
 
-    case "$file_path" in
-        "$HOME/.copilot/copilot-instructions.md"|\
-        "$HOME/.claude/CLAUDE.md"|\
-        "$HOME/.codex/AGENTS.md"|\
-        "$HOME/.pi/agent/AGENTS.md")
-            return 0
-            ;;
-        *)
-            return 1
-            ;;
-    esac
+    for harness_path in "${HARNESS_PATHS[@]}"; do
+        [[ "$file_path" != "$harness_path" ]] || return 0
+    done
+    return 1
 }
 
 # Claude Code also loads AGENTS.md from every parent of the working directory,
@@ -1011,15 +1016,70 @@ acquire_service_lock() {
     TEMP_PATHS+=("$lock_dir")
 }
 
+# Compares the candidate with the current output and records what must change
+# in the OUTPUT_* globals.
+inspect_output() {
+    local candidate="$1"
+
+    OUTPUT_CONTENT_CHANGE=0
+    OUTPUT_PERMISSION_CHANGE=0
+    OUTPUT_MODE=""
+
+    if ! output_is_current "$candidate"; then
+        OUTPUT_CONTENT_CHANGE=1
+    fi
+
+    if [[ -e "$OUTPUT_FILE" && ! -f "$OUTPUT_FILE" ]]; then
+        die "generated path exists but is not a file: $(display_path "$OUTPUT_FILE")"
+    fi
+    if [[ -e "$OUTPUT_DIR" && ! -d "$OUTPUT_DIR" ]]; then
+        die "generated directory path exists but is not a directory: $(display_path "$OUTPUT_DIR")"
+    fi
+
+    if [[ -e "$OUTPUT_FILE" || -L "$OUTPUT_FILE" ]]; then
+        OUTPUT_MODE="$(file_mode "$OUTPUT_FILE" || true)"
+        if [[ "$OUTPUT_MODE" != "600" || -L "$OUTPUT_FILE" ]]; then
+            OUTPUT_PERMISSION_CHANGE=1
+        fi
+    fi
+}
+
+# Applies the changes found by inspect_output. Content is replaced atomically
+# after any existing output is backed up to OUTPUT_BACKUP_FILE.
+apply_output() {
+    local candidate="$1"
+    local output_temp
+    local backup_timestamp
+
+    OUTPUT_BACKUP_FILE=""
+
+    if [[ ! -e "$OUTPUT_DIR" ]]; then
+        mkdir -p "$OUTPUT_DIR"
+        chmod 700 "$OUTPUT_DIR"
+    fi
+
+    if [[ "$OUTPUT_CONTENT_CHANGE" -eq 0 ]]; then
+        chmod 600 "$OUTPUT_FILE"
+        return
+    fi
+
+    output_temp="$(mktemp "$OUTPUT_DIR/.AGENTS.md.XXXXXX")"
+    TEMP_PATHS+=("$output_temp")
+    cp "$candidate" "$output_temp"
+    chmod 600 "$output_temp"
+
+    if [[ -e "$OUTPUT_FILE" || -L "$OUTPUT_FILE" ]]; then
+        ensure_backup_home
+        backup_timestamp="$(date -u +%Y%m%dT%H%M%SZ)"
+        OUTPUT_BACKUP_FILE="$(backup_item "$OUTPUT_FILE" "$backup_timestamp")"
+    fi
+
+    mv -f "$output_temp" "$OUTPUT_FILE"
+}
+
 command_service_run() {
     local workspace
     local candidate
-    local output_mode=""
-    local content_change=0
-    local permission_change=0
-    local output_temp
-    local backup_file=""
-    local backup_timestamp=""
     local result_action="unchanged"
     local result_details
 
@@ -1043,26 +1103,9 @@ command_service_run() {
     TEMP_PATHS+=("$workspace")
     candidate="$workspace/AGENTS.md"
     write_candidate "$candidate"
+    inspect_output "$candidate"
 
-    if ! output_is_current "$candidate"; then
-        content_change=1
-    fi
-
-    if [[ -e "$OUTPUT_FILE" && ! -f "$OUTPUT_FILE" ]]; then
-        die "generated path exists but is not a file: $(display_path "$OUTPUT_FILE")"
-    fi
-    if [[ -e "$OUTPUT_DIR" && ! -d "$OUTPUT_DIR" ]]; then
-        die "generated directory path exists but is not a directory: $(display_path "$OUTPUT_DIR")"
-    fi
-
-    if [[ -e "$OUTPUT_FILE" || -L "$OUTPUT_FILE" ]]; then
-        output_mode="$(file_mode "$OUTPUT_FILE" || true)"
-        if [[ "$output_mode" != "600" || -L "$OUTPUT_FILE" ]]; then
-            permission_change=1
-        fi
-    fi
-
-    if [[ "$content_change" -eq 0 && "$permission_change" -eq 0 ]]; then
+    if [[ "$OUTPUT_CONTENT_CHANGE" -eq 0 && "$OUTPUT_PERMISSION_CHANGE" -eq 0 ]]; then
         if [[ "$(file_owner "$OUTPUT_FILE" || true)" == "$(id -u)" ]]; then
             result_details="$(display_path "$OUTPUT_FILE") was already current."
             record_service_history "ok" "$result_action" "$result_details"
@@ -1079,31 +1122,15 @@ command_service_run() {
         fi
     fi
 
-    if [[ ! -e "$OUTPUT_DIR" ]]; then
-        mkdir -p "$OUTPUT_DIR"
-        chmod 700 "$OUTPUT_DIR"
-    fi
+    apply_output "$candidate"
 
-    if [[ "$content_change" -eq 1 ]]; then
-        output_temp="$(mktemp "$OUTPUT_DIR/.AGENTS.md.XXXXXX")"
-        TEMP_PATHS+=("$output_temp")
-        cp "$candidate" "$output_temp"
-        chmod 600 "$output_temp"
-
-        if [[ -e "$OUTPUT_FILE" || -L "$OUTPUT_FILE" ]]; then
-            ensure_backup_home
-            backup_timestamp="$(date -u +%Y%m%dT%H%M%SZ)"
-            backup_file="$(backup_item "$OUTPUT_FILE" "$backup_timestamp")"
-        fi
-
-        mv -f "$output_temp" "$OUTPUT_FILE"
+    if [[ "$OUTPUT_CONTENT_CHANGE" -eq 1 ]]; then
         result_action="built"
         result_details="Updated $(display_path "$OUTPUT_FILE")."
-        if [[ -n "$backup_file" ]]; then
-            result_details="$result_details Backup: $(display_path "$backup_file")."
+        if [[ -n "$OUTPUT_BACKUP_FILE" ]]; then
+            result_details="$result_details Backup: $(display_path "$OUTPUT_BACKUP_FILE")."
         fi
     else
-        chmod 600 "$OUTPUT_FILE"
         result_action="permissions"
         result_details="Set $(display_path "$OUTPUT_FILE") permissions to 0600."
     fi
@@ -1117,12 +1144,6 @@ command_build() {
     local workspace
     local candidate
     local plan_dir
-    local output_mode=""
-    local content_change=0
-    local permission_change=0
-    local output_temp
-    local backup_file=""
-    local backup_timestamp=""
 
     if [[ "$CONFIG_SHARED_ACTIVE" -eq 1 ]]; then
         validate_configured_shared_source
@@ -1135,27 +1156,9 @@ command_build() {
     candidate="$workspace/AGENTS.md"
     plan_dir="$workspace/plan"
     write_candidate "$candidate"
+    inspect_output "$candidate"
 
-    if ! output_is_current "$candidate"; then
-        content_change=1
-    fi
-
-    if [[ -e "$OUTPUT_FILE" && ! -f "$OUTPUT_FILE" ]]; then
-        die "generated path exists but is not a file: $(display_path "$OUTPUT_FILE")"
-    fi
-
-    if [[ -e "$OUTPUT_DIR" && ! -d "$OUTPUT_DIR" ]]; then
-        die "generated directory path exists but is not a directory: $(display_path "$OUTPUT_DIR")"
-    fi
-
-    if [[ -e "$OUTPUT_FILE" || -L "$OUTPUT_FILE" ]]; then
-        output_mode="$(file_mode "$OUTPUT_FILE" || true)"
-        if [[ "$output_mode" != "600" || -L "$OUTPUT_FILE" ]]; then
-            permission_change=1
-        fi
-    fi
-
-    if [[ "$content_change" -eq 0 && "$permission_change" -eq 0 ]]; then
+    if [[ "$OUTPUT_CONTENT_CHANGE" -eq 0 && "$OUTPUT_PERMISSION_CHANGE" -eq 0 ]]; then
         printf 'No changes. %s is up to date.\n' "$(display_path "$OUTPUT_FILE")"
         return
     fi
@@ -1171,18 +1174,18 @@ command_build() {
     elif [[ -L "$OUTPUT_FILE" ]]; then
         printf '  back up and replace %s -> %s\n' \
             "$(display_path "$OUTPUT_FILE")" "$(display_path "$(readlink "$OUTPUT_FILE")")"
-    elif [[ "$content_change" -eq 1 ]]; then
+    elif [[ "$OUTPUT_CONTENT_CHANGE" -eq 1 ]]; then
         printf '  back up and update %s\n' "$(display_path "$OUTPUT_FILE")"
     fi
 
     if [[ -f "$OUTPUT_FILE" && ! -L "$OUTPUT_FILE" ]]; then
-        if [[ "$output_mode" != "600" ]]; then
+        if [[ "$OUTPUT_MODE" != "600" ]]; then
             printf '  set %s permissions to 0600\n' "$(display_path "$OUTPUT_FILE")"
         fi
     fi
 
     printf '\nProposed content changes:\n\n'
-    if [[ "$content_change" -eq 1 ]]; then
+    if [[ "$OUTPUT_CONTENT_CHANGE" -eq 1 ]]; then
         show_build_diff "$candidate" "$plan_dir"
     else
         printf '  No content changes.\n'
@@ -1193,30 +1196,10 @@ command_build() {
         return
     fi
 
-    if [[ ! -e "$OUTPUT_DIR" ]]; then
-        mkdir -p "$OUTPUT_DIR"
-        chmod 700 "$OUTPUT_DIR"
-    fi
+    apply_output "$candidate"
 
-    if [[ "$content_change" -eq 1 ]]; then
-        output_temp="$(mktemp "$OUTPUT_DIR/.AGENTS.md.XXXXXX")"
-        TEMP_PATHS+=("$output_temp")
-        cp "$candidate" "$output_temp"
-        chmod 600 "$output_temp"
-
-        if [[ -e "$OUTPUT_FILE" || -L "$OUTPUT_FILE" ]]; then
-            ensure_backup_home
-            backup_timestamp="$(date -u +%Y%m%dT%H%M%SZ)"
-            backup_file="$(backup_item "$OUTPUT_FILE" "$backup_timestamp")"
-        fi
-
-        mv -f "$output_temp" "$OUTPUT_FILE"
-    else
-        chmod 600 "$OUTPUT_FILE"
-    fi
-
-    if [[ -n "$backup_file" ]]; then
-        printf '\nBackup: %s\n' "$(display_path "$backup_file")"
+    if [[ -n "$OUTPUT_BACKUP_FILE" ]]; then
+        printf '\nBackup: %s\n' "$(display_path "$OUTPUT_BACKUP_FILE")"
     fi
     printf '\nBuilt %s.\n' "$(display_path "$OUTPUT_FILE")"
 }
@@ -1389,18 +1372,6 @@ command_status() {
     local link_index
     local link_path
     local link_target
-    local link_names=(
-        "Copilot"
-        "Claude"
-        "Codex"
-        "Pi"
-    )
-    local link_paths=(
-        "$HOME/.copilot/copilot-instructions.md"
-        "$HOME/.claude/CLAUDE.md"
-        "$HOME/.codex/AGENTS.md"
-        "$HOME/.pi/agent/AGENTS.md"
-    )
 
     printf 'Configuration\n'
     if [[ "$CONFIG_SHARED_ACTIVE" -eq 1 ]]; then
@@ -1480,35 +1451,35 @@ command_status() {
     fi
 
     printf '\nHarness links\n'
-    for ((link_index = 0; link_index < ${#link_paths[@]}; link_index++)); do
-        link_path="${link_paths[$link_index]}"
+    for ((link_index = 0; link_index < ${#HARNESS_PATHS[@]}; link_index++)); do
+        link_path="${HARNESS_PATHS[$link_index]}"
         if harness_uses_import "$link_path"; then
             if harness_entry_is_current "$link_path"; then
                 printf '✅ %s: %s imports %s\n' \
-                    "${link_names[$link_index]}" "$(display_path "$link_path")" "$(display_path "$OUTPUT_FILE")"
+                    "${HARNESS_NAMES[$link_index]}" "$(display_path "$link_path")" "$(display_path "$OUTPUT_FILE")"
             elif [[ -e "$link_path" || -L "$link_path" ]]; then
                 printf '⚠️  %s: %s does not import %s\n' \
-                    "${link_names[$link_index]}" "$(display_path "$link_path")" "$(display_path "$OUTPUT_FILE")"
+                    "${HARNESS_NAMES[$link_index]}" "$(display_path "$link_path")" "$(display_path "$OUTPUT_FILE")"
             else
                 printf '❌ %s: %s is missing (expected to import %s)\n' \
-                    "${link_names[$link_index]}" "$(display_path "$link_path")" "$(display_path "$OUTPUT_FILE")"
+                    "${HARNESS_NAMES[$link_index]}" "$(display_path "$link_path")" "$(display_path "$OUTPUT_FILE")"
             fi
         elif [[ -L "$link_path" ]]; then
             link_target="$(readlink "$link_path")"
             if [[ "$link_target" == "$OUTPUT_FILE" ]]; then
                 printf '✅ %s: %s -> %s\n' \
-                    "${link_names[$link_index]}" "$(display_path "$link_path")" "$(display_path "$link_target")"
+                    "${HARNESS_NAMES[$link_index]}" "$(display_path "$link_path")" "$(display_path "$link_target")"
             else
                 printf '⚠️  %s: %s -> %s (expected -> %s)\n' \
-                    "${link_names[$link_index]}" "$(display_path "$link_path")" \
+                    "${HARNESS_NAMES[$link_index]}" "$(display_path "$link_path")" \
                     "$(display_path "$link_target")" "$(display_path "$OUTPUT_FILE")"
             fi
         elif [[ -e "$link_path" ]]; then
             printf '⚠️  %s: %s is not a symlink (expected -> %s)\n' \
-                "${link_names[$link_index]}" "$(display_path "$link_path")" "$(display_path "$OUTPUT_FILE")"
+                "${HARNESS_NAMES[$link_index]}" "$(display_path "$link_path")" "$(display_path "$OUTPUT_FILE")"
         else
             printf '❌ %s: %s is missing (expected -> %s)\n' \
-                "${link_names[$link_index]}" "$(display_path "$link_path")" "$(display_path "$OUTPUT_FILE")"
+                "${HARNESS_NAMES[$link_index]}" "$(display_path "$link_path")" "$(display_path "$OUTPUT_FILE")"
         fi
     done
 
@@ -1550,18 +1521,6 @@ command_install() {
     local backup_file
     local backup_timestamp=""
     local backups_started=0
-    local link_names=(
-        "Copilot"
-        "Claude"
-        "Codex"
-        "Pi"
-    )
-    local link_paths=(
-        "$HOME/.copilot/copilot-instructions.md"
-        "$HOME/.claude/CLAUDE.md"
-        "$HOME/.codex/AGENTS.md"
-        "$HOME/.pi/agent/AGENTS.md"
-    )
 
     if [[ "$CONFIG_SHARED_ACTIVE" -eq 1 ]]; then
         validate_configured_shared_source
@@ -1590,8 +1549,8 @@ command_install() {
         fi
     fi
 
-    for ((link_index = 0; link_index < ${#link_paths[@]}; link_index++)); do
-        link_path="${link_paths[$link_index]}"
+    for ((link_index = 0; link_index < ${#HARNESS_PATHS[@]}; link_index++)); do
+        link_path="${HARNESS_PATHS[$link_index]}"
 
         if harness_entry_is_current "$link_path"; then
             continue
@@ -1601,9 +1560,9 @@ command_install() {
 
         changes=$((changes + 1))
         if [[ -e "$link_path" || -L "$link_path" ]]; then
-            printf '  back up and replace %s for %s\n' "$(display_path "$link_path")" "${link_names[$link_index]}"
+            printf '  back up and replace %s for %s\n' "$(display_path "$link_path")" "${HARNESS_NAMES[$link_index]}"
         else
-            printf '  create %s for %s\n' "$(display_path "$link_path")" "${link_names[$link_index]}"
+            printf '  create %s for %s\n' "$(display_path "$link_path")" "${HARNESS_NAMES[$link_index]}"
         fi
     done
 
@@ -1639,8 +1598,8 @@ command_install() {
         ln -s "$CONFIG_SHARED_TARGET" "$shared_alias"
     fi
 
-    for ((link_index = 0; link_index < ${#link_paths[@]}; link_index++)); do
-        link_path="${link_paths[$link_index]}"
+    for ((link_index = 0; link_index < ${#HARNESS_PATHS[@]}; link_index++)); do
+        link_path="${HARNESS_PATHS[$link_index]}"
 
         if harness_entry_is_current "$link_path"; then
             continue
