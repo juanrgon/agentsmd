@@ -14,9 +14,23 @@ This installs `agentsmd` to `~/.local/bin`. An existing command is backed up
 with a UTC timestamp before it is replaced. The installer uses GitHub's API so
 a just-pushed version is downloaded instead of an older raw branch response.
 
+## Set up a computer
+
+```bash
+agentsmd init <owner>/<repository> --checkout ~/github.com/<owner>/<repository>
+```
+
+`init` clones the shared repository when needed, writes
+`~/agentsmd/config.toml`, creates an empty `~/AGENTS.local.md`, then runs `build`
+and `install`. Each step shows what it will do and requires the full word
+`yes`. It is safe to run again. `--checkout` is optional, and `--path` selects a
+source file other than `AGENTS.shared.md`. A private repository needs Git to be
+able to log in. If you use the GitHub CLI, run `gh auth setup-git` first.
+
 ## Use
 
 ```bash
+agentsmd init <owner>/<repository>
 agentsmd status
 agentsmd code
 agentsmd build

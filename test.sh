@@ -630,6 +630,107 @@ test_commit_keeps_a_commit_when_push_fails() {
     pass
 }
 
+new_init_home() {
+    local name="$1"
+    local home
+
+    home="$(new_commit_home "$name")"
+    rm -r "$TEST_ROOT/$name/checkout" "$home/agentsmd"
+    rm "$home/AGENTS.shared.md" "$home/AGENTS.local.md"
+    printf '%s' "$home"
+}
+
+test_init_sets_up_a_new_computer() {
+    local home
+    local base="$TEST_ROOT/init-new"
+    local checkout="$base/checkout"
+    local output
+
+    CURRENT_TEST="init sets up a new computer from the shared repository"
+    home="$(new_init_home init-new)"
+
+    output="$(
+        printf 'yes\nyes\nyes\n' | \
+            HOME="$home" "$AGENTSMD" init "$base/remote.git" --checkout "$checkout"
+    )"
+    assert_contains "$output" "clone $base/remote.git"
+    [[ -d "$checkout/.git" ]] || fail "init did not clone the repository"
+    [[ -f "$home/AGENTS.local.md" && ! -s "$home/AGENTS.local.md" ]] || \
+        fail "init did not create an empty local source"
+    grep -F 'shared instructions' "$home/AGENTS.md" >/dev/null || \
+        fail "init did not build the generated file"
+    [[ "$(readlink "$home/AGENTS.shared.md")" == "$checkout/AGENTS.shared.md" ]] || \
+        fail "init did not link the shared source"
+    [[ "$(readlink "$home/.codex/AGENTS.md")" == "$home/AGENTS.md" ]] || \
+        fail "init did not link Codex"
+
+    output="$(HOME="$home" "$AGENTSMD" status)"
+    assert_contains "$output" "Managed shared source is ready"
+    assert_contains "$output" "✅ Current: ~/AGENTS.md"
+    assert_contains "$output" "✅ Claude: ~/.claude/CLAUDE.md imports ~/AGENTS.md"
+
+    output="$(HOME="$home" "$AGENTSMD" init </dev/null)"
+    assert_contains "$output" "No changes. ~/AGENTS.md is up to date."
+    assert_contains "$output" "No changes. All configured links are installed."
+
+    pass
+}
+
+test_init_cancellation_changes_nothing() {
+    local home
+    local base="$TEST_ROOT/init-cancel"
+    local checkout="$base/checkout"
+    local output
+
+    CURRENT_TEST="init cancellation leaves the computer unchanged"
+    home="$(new_init_home init-cancel)"
+
+    output="$(
+        printf 'no\n' | \
+            HOME="$home" "$AGENTSMD" init "$base/remote.git" --checkout "$checkout"
+    )"
+    assert_contains "$output" "Setup cancelled. No files were changed."
+    [[ ! -e "$checkout" ]] || fail "cancelled init cloned the repository"
+    [[ ! -e "$home/agentsmd/config.toml" ]] || fail "cancelled init wrote config"
+    [[ ! -e "$home/AGENTS.local.md" ]] || fail "cancelled init created the local source"
+
+    pass
+}
+
+test_init_rejects_bad_requests() {
+    local home
+    local configured_home
+    local output
+    local status
+
+    CURRENT_TEST="init rejects missing, invalid, and conflicting repositories"
+    home="$(new_init_home init-invalid)"
+
+    set +e
+    output="$(HOME="$home" "$AGENTSMD" init </dev/null 2>&1)"
+    status=$?
+    set -e
+    [[ "$status" -eq 1 ]] || fail "init without a repository did not exit 1"
+    assert_contains "$output" "usage: agentsmd init"
+
+    set +e
+    output="$(HOME="$home" "$AGENTSMD" init 'not a repository' </dev/null 2>&1)"
+    status=$?
+    set -e
+    [[ "$status" -eq 1 ]] || fail "init accepted an invalid repository"
+    assert_contains "$output" "repository must be owner/name"
+
+    configured_home="$(new_commit_home init-conflict)"
+    set +e
+    output="$(HOME="$configured_home" "$AGENTSMD" init someone/else </dev/null 2>&1)"
+    status=$?
+    set -e
+    [[ "$status" -eq 1 ]] || fail "init accepted a conflicting repository"
+    assert_contains "$output" "not https://github.com/someone/else.git"
+
+    pass
+}
+
 push_remote_change() {
     local base="$1"
     local file="$2"
@@ -1861,7 +1962,7 @@ test_status_summarizes_service_state() {
     pass
 }
 
-printf '1..43\n'
+printf '1..46\n'
 test_code_opens_overridden_sources_and_skills_once
 test_code_uses_repository_backed_shared_source
 test_code_rejects_missing_inputs
@@ -1877,6 +1978,9 @@ test_commit_treats_configured_paths_literally
 test_commit_refuses_to_push_existing_commits
 test_commit_refuses_a_behind_checkout
 test_commit_keeps_a_commit_when_push_fails
+test_init_sets_up_a_new_computer
+test_init_cancellation_changes_nothing
+test_init_rejects_bad_requests
 test_pull_previews_and_fast_forwards
 test_pull_protects_conflicting_local_edits
 test_pull_refuses_diverged_checkout

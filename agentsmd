@@ -96,6 +96,7 @@ Usage:
   $PROGRAM_NAME <command>
 
 Commands:
+  init         Set up this computer from a shared repository
   status       Show shared-source, generated-file, link, and service state
   code         Open the editable sources and canonical skills in VS Code
   build        Show the proposed AGENTS.md diff and apply it after approval
@@ -121,13 +122,18 @@ may contain private local instructions, so agentsmd writes it with owner-only
 permissions.
 
 Typical workflow:
-  1. Configure the shared repository and create AGENTS.local.md.
+  1. Run "$PROGRAM_NAME init <owner/name>" once on each computer.
   2. Run "$PROGRAM_NAME code" to edit the sources and canonical skills.
   3. Run "$PROGRAM_NAME build" and review the proposed diff.
-  4. Run "$PROGRAM_NAME install" once to connect the source and harness links.
-  5. Run "$PROGRAM_NAME commit" after editing shared instructions.
+  4. Run "$PROGRAM_NAME commit" after editing shared instructions.
+  5. Run "$PROGRAM_NAME pull" to get changes made on another computer.
   6. Run "$PROGRAM_NAME status" whenever you want to check for drift.
   7. Optionally run "$PROGRAM_NAME service install" for automatic builds.
+
+The init command clones the shared repository when needed, writes
+config.toml, creates an empty AGENTS.local.md, then runs build and install.
+Each step shows what it will do and requires you to enter "yes". Options:
+--path FILE (default AGENTS.shared.md) and --checkout DIR.
 
 The build command combines AGENTS.shared.md followed by AGENTS.local.md without
 changing their content. It shows the proposed change with "git diff --no-index"
@@ -165,8 +171,8 @@ Optional environment variables:
   AGENTSMD_UPDATE_URL   Override the self-update download URL
   XDG_CACHE_HOME        Override the default backup directory
 
-The commit, pull, and self-update commands make network requests. No other
-command pulls, pushes, or commits.
+The init, commit, pull, and self-update commands make network requests. No
+other command pulls, pushes, or commits.
 EOF
 }
 
@@ -1454,6 +1460,169 @@ command_commit() {
         "$(display_path "$CONFIG_SHARED_TARGET")" "$commit_oid"
 }
 
+normalize_init_repository() {
+    local repository="$1"
+
+    case "$repository" in
+        *://*|git@*:*|/*)
+            printf '%s' "$repository"
+            return
+            ;;
+    esac
+
+    if [[ "$repository" =~ ^[A-Za-z0-9][A-Za-z0-9_.-]*/[A-Za-z0-9_.-]+$ ]]; then
+        printf 'https://github.com/%s.git' "${repository%.git}"
+        return
+    fi
+    die "repository must be owner/name, a Git URL, or an absolute path: $repository"
+}
+
+validate_init_config_value() {
+    local name="$1"
+    local value="$2"
+
+    case "$value" in
+        *\"*|*\\*|*$'\n'*|*$'\r'*)
+            die "$name cannot contain quotes, backslashes, or line breaks"
+            ;;
+    esac
+}
+
+write_init_config() {
+    local checkout="$1"
+
+    mkdir -p "$(dirname "$CONFIG_FILE")"
+    {
+        printf '[shared]\n'
+        printf 'repository = "%s"\n' "$CONFIG_SHARED_REPOSITORY"
+        printf 'path = "%s"\n' "$CONFIG_SHARED_PATH"
+        if [[ -n "$checkout" ]]; then
+            printf 'checkout = "%s"\n' "$checkout"
+        fi
+    } >"$CONFIG_FILE"
+}
+
+# Plans from in-memory config so a cancelled init leaves nothing behind. The
+# build and install steps then show their own previews and ask separately.
+command_init() {
+    local repository=""
+    local shared_path=""
+    local checkout=""
+    local write_config=0
+    local clone_checkout=0
+    local create_local=0
+
+    while [[ "$#" -gt 0 ]]; do
+        case "$1" in
+            --path|--checkout)
+                [[ "$#" -ge 2 ]] || die "$1 requires a value"
+                if [[ "$1" == "--path" ]]; then
+                    shared_path="$2"
+                else
+                    checkout="$2"
+                fi
+                shift 2
+                ;;
+            -*)
+                die "unknown option: $1"
+                ;;
+            *)
+                [[ -z "$repository" ]] || die "unexpected argument: $1"
+                repository="$1"
+                shift
+                ;;
+        esac
+    done
+
+    if [[ -n "$repository" ]]; then
+        repository="$(normalize_init_repository "$repository")"
+    fi
+
+    if [[ "$CONFIG_SHARED_ACTIVE" -eq 1 ]]; then
+        if [[ -n "$repository" ]] && ! repository_urls_match "$repository" "$CONFIG_SHARED_REPOSITORY"; then
+            die "already configured for $CONFIG_SHARED_REPOSITORY, not $repository; edit $(display_path "$CONFIG_FILE") to change it"
+        fi
+        if [[ -n "$shared_path" && "$shared_path" != "$CONFIG_SHARED_PATH" ]]; then
+            die "already configured with path $CONFIG_SHARED_PATH; edit $(display_path "$CONFIG_FILE") to change it"
+        fi
+        if [[ -n "$checkout" && "$(expand_configured_checkout "$checkout")" != "$CONFIG_SHARED_CHECKOUT" ]]; then
+            die "already configured with checkout $(display_path "$CONFIG_SHARED_CHECKOUT"); edit $(display_path "$CONFIG_FILE") to change it"
+        fi
+    else
+        [[ -n "$repository" ]] || \
+            die "usage: $PROGRAM_NAME init <owner/name or Git URL> [--path FILE] [--checkout DIR]"
+        validate_init_config_value "repository" "$repository"
+        validate_init_config_value "--path" "$shared_path"
+        validate_init_config_value "--checkout" "$checkout"
+
+        CONFIG_SHARED_REPOSITORY="$repository"
+        CONFIG_SHARED_PATH="${shared_path:-AGENTS.shared.md}"
+        validate_configured_relative_path
+        if [[ -n "$checkout" ]]; then
+            CONFIG_SHARED_CHECKOUT="$(expand_configured_checkout "$checkout")"
+        elif CONFIG_SHARED_CHECKOUT="$(configured_checkout_from_shared_link)"; then
+            :
+        else
+            CONFIG_SHARED_CHECKOUT="$(default_configured_checkout)"
+        fi
+        CONFIG_SHARED_TARGET="$CONFIG_SHARED_CHECKOUT/$CONFIG_SHARED_PATH"
+        CONFIG_SHARED_ACTIVE=1
+        write_config=1
+    fi
+
+    if [[ -e "$CONFIG_SHARED_CHECKOUT" || -L "$CONFIG_SHARED_CHECKOUT" ]]; then
+        validate_configured_shared_source
+    else
+        clone_checkout=1
+    fi
+    if [[ ! -e "$LOCAL_FILE" && ! -L "$LOCAL_FILE" ]]; then
+        create_local=1
+    fi
+
+    if [[ "$write_config" -eq 1 || "$clone_checkout" -eq 1 || "$create_local" -eq 1 ]]; then
+        printf 'agentsmd will perform the following actions:\n\n'
+        if [[ "$clone_checkout" -eq 1 ]]; then
+            printf '  clone %s to %s\n' "$CONFIG_SHARED_REPOSITORY" "$(display_path "$CONFIG_SHARED_CHECKOUT")"
+        fi
+        if [[ "$write_config" -eq 1 ]]; then
+            printf '  create %s\n' "$(display_path "$CONFIG_FILE")"
+        fi
+        if [[ "$create_local" -eq 1 ]]; then
+            printf '  create an empty %s\n' "$(display_path "$LOCAL_FILE")"
+        fi
+
+        if ! confirm_apply; then
+            printf '\nSetup cancelled. No files were changed.\n'
+            return
+        fi
+
+        if [[ "$clone_checkout" -eq 1 ]]; then
+            mkdir -p "$(dirname "$CONFIG_SHARED_CHECKOUT")"
+            if ! git clone --quiet -- "$CONFIG_SHARED_REPOSITORY" "$CONFIG_SHARED_CHECKOUT"; then
+                die "could not clone $CONFIG_SHARED_REPOSITORY; check that Git can log in (for GitHub CLI users: gh auth setup-git)"
+            fi
+            validate_configured_shared_source
+        fi
+        if [[ "$write_config" -eq 1 ]]; then
+            write_init_config "$checkout"
+        fi
+        if [[ "$create_local" -eq 1 ]]; then
+            mkdir -p "$(dirname "$LOCAL_FILE")"
+            : >"$LOCAL_FILE"
+        fi
+
+        load_config
+        validate_paths
+        printf '\n'
+    fi
+
+    command_build
+    printf '\n'
+    command_install
+    printf '\nRun "%s status" to check the result.\n' "$PROGRAM_NAME"
+    printf 'On macOS, run "%s service install" for automatic builds.\n' "$PROGRAM_NAME"
+}
+
 command_status() {
     local workspace
     local candidate
@@ -2396,7 +2565,7 @@ main() {
     validate_paths
 
     case "$command" in
-        service)
+        service|init)
             ;;
         commit)
             if [[ "$#" -gt 2 ]]; then
@@ -2425,6 +2594,10 @@ main() {
             ;;
         pull)
             command_pull
+            ;;
+        init)
+            shift
+            command_init "$@"
             ;;
         install)
             command_install
