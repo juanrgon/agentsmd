@@ -1,6 +1,6 @@
 # agentsmd
 
-Build one `~/AGENTS.md` from shared and machine-specific source files, then
+Build one `~/AGENTS.md` from shared, profile and local instructions, then
 connect it to GitHub Copilot CLI, Claude Code, Codex, and Pi.
 
 ## Install
@@ -20,25 +20,64 @@ Run `agentsmd sync` to choose `work` or `personal`. You can also run
 `agentsmd sync work` or `agentsmd sync personal` on the first run. The command
 saves the choice in `~/.agentsmd-profile`. Check it with `agentsmd status`.
 
-- **Work** creates missing `~/AGENTS.shared.md` and `~/AGENTS.local.md` files
-  locally. It refuses repository config, linked sources, `init`, `pull`, and
-  `commit`. Keep a separate backup of these files and your work skills.
-- **Personal** uses the repository in `~/agentsmd/config.toml`. On a new machine
-  it asks for a repository and runs `init`. Later syncs fetch changes for
-  review. Sync never pushes. If you already have unmanaged instructions, review
-  them before using `init` to connect a repository.
+Sync creates missing local files and folders. It reads three layers in order:
 
-Both profiles build `~/AGENTS.md` and repair agent links on this computer.
-If available, sync offers to run `~/.agents/bin/bootstrap` for work or
-`bin/bootstrap` from the personal checkout to refresh skills. Only approve
-scripts you trust. Skip this step to sync instructions alone.
+| Layer | Default instructions | Default skill directory |
+| --- | --- | --- |
+| Shared | `~/AGENTS.shared.md` | `~/agentsmd/shared/skills/` |
+| Selected profile | `~/AGENTS.work.md` or `~/AGENTS.personal.md` | `~/agentsmd/work/skills/` or `~/agentsmd/personal/skills/` |
+| Local | `~/AGENTS.local.md` | `~/agentsmd/local/skills/` |
+
+`agentsmd code` opens the three files and their skill directories in VS Code.
+Edit instructions there, then run `agentsmd build`. After adding, moving or
+removing a skill, run `agentsmd sync`. Sync links folders containing `SKILL.md`
+into `~/.agents/skills/` and each agent's skill directory. It refuses duplicate
+names before changing links. Existing independent installs stay in place and
+appear as unmanaged in `status`. To adopt one, move its source folder into one
+layer and sync. Keep separately installed Git checkouts under their own control.
 
 Each home directory has one profile because the agents share the same files
 and skill directories. A mismatched profile stops the sync. Use separate OS
 accounts if you need both on one computer. Existing setups keep working
 without a profile until you run `sync`.
 
-## Set up a repository manually
+## Connect separate repositories
+
+By default the layers are local. To sync between machines, edit the sample
+`~/agentsmd/config.toml` created by `sync`. Add only the repositories this
+computer should access. For example, on a work machine:
+
+```toml
+[shared]
+repository = "https://github.com/OWNER/common-instructions.git"
+allowWork = true
+
+[work]
+repository = "https://github.com/ORG/work-instructions.git"
+```
+
+On a personal machine use `[personal]` instead of `[work]`. A work profile
+refuses a shared repository unless you explicitly set `allowWork = true`.
+Review the whole repository first, including its skills. Keep personal content
+in the personal repository, never in the common one.
+
+Each repository needs its own `AGENTS.<layer>.md` and can include `skills/`.
+Set `path` to use a different instruction filename and `checkout` to reuse a
+local clone. The default profile checkout is `~/agentsmd/repos/<profile>`.
+Configured sources replace that layer's local inputs. Move any existing
+content to the correct repo before enabling it. Sync does not upload or copy
+those files for you. If switching from a legacy personal checkout, move its
+settings from `[shared]` to `[personal]`, specify its existing `path` and
+`checkout`, and move the old `~/AGENTS.shared.md` symlink aside.
+
+`sync` asks before cloning or fast-forwarding each configured repository. It
+never pushes, runs a repository's bootstrap, or contacts another computer.
+`agentsmd commit` publishes only the shared instruction file after approval.
+Use `agentsmd commit profile` for the selected profile's instruction file.
+Commit skills separately in the appropriate repo. Local files are never part
+of either commit.
+
+## Set up a repository without profiles
 
 ```bash
 agentsmd init <owner>/<repository> --checkout ~/github.com/<owner>/<repository>
@@ -68,7 +107,7 @@ agentsmd service install
 - `status` shows the configured shared repository, uncommitted shared changes,
   source files, whether `~/AGENTS.md` is current, the harness links, and
   whether the background service is running.
-- `code` opens the editable shared and local sources plus `~/.agents/skills` in
+- Without a profile, `code` opens the shared and local sources plus `~/.agents/skills` in
   one VS Code CLI invocation. If the skills folder is missing, it warns and
   opens the sources. It does not open the generated `~/AGENTS.md`.
 - `build` previews the generated diff and requires approval before changing
@@ -86,9 +125,9 @@ agentsmd service install
   load it twice.
 - `self-update` downloads and installs the latest `agentsmd` command.
 - `service install` installs a per-user macOS LaunchAgent. It rebuilds the
-  generated file at login and whenever either source file changes.
+  generated file at login and whenever an instruction source changes.
 
-The default source files are:
+Without a profile the two default source files are:
 
 - `~/AGENTS.shared.md` for instructions shared across computers
 - `~/AGENTS.local.md` for machine-specific or private instructions
@@ -199,7 +238,7 @@ agentsmd service uninstall
 
 `service install` writes `~/Library/LaunchAgents/com.juanrgon.agentsmd.plist`,
 loads it for the current user, and starts the first build. The LaunchAgent
-watches the configured shared and local source paths. Rapid edits are
+watches the shared, active profile and local source paths. Rapid edits are
 coalesced with a five-second throttle. If a source is a symlink when the
 service is installed, its resolved target is watched too.
 

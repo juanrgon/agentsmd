@@ -8,6 +8,13 @@ DEFAULT_CONFIG_RELATIVE_PATH="agentsmd/config.toml"
 CONFIG_FILE="${AGENTSMD_CONFIG_FILE:-$HOME/$DEFAULT_CONFIG_RELATIVE_PATH}"
 PROFILE_FILE="$HOME/.agentsmd-profile"
 PROFILE=""
+PROFILE_SOURCE=""
+PROFILE_REPOSITORY=""
+PROFILE_CHECKOUT=""
+PROFILE_PATH=""
+SHARED_SKILLS=""
+PROFILE_SKILLS=""
+LOCAL_SKILLS="$HOME/agentsmd/local/skills"
 SYNC_ACTIVE=0
 SHARED_FILE="${AGENTSMD_SHARED_FILE:-$HOME/AGENTS.shared.md}"
 LOCAL_FILE="${AGENTSMD_LOCAL_FILE:-$HOME/AGENTS.local.md}"
@@ -104,7 +111,7 @@ Commands:
   status       Show shared-source, generated-file, link, and service state
   code         Open the editable sources and canonical skills in VS Code
   build        Show the proposed AGENTS.md diff and apply it after approval
-  commit       Review, commit, and push shared-source changes
+  commit       Review and push the shared source, or use commit profile
   pull         Review and fast-forward to the latest shared-source changes
   install      Create or repair the shared-source and harness links
   self-update  Update the agentsmd command itself
@@ -122,13 +129,14 @@ Files:
   Service state:  $(display_path "$SERVICE_STATE_HOME")
 
 The generated file is local build output. It starts with a do-not-edit warning
-and wraps the shared and local source content in labeled boundary markers. It
+and wraps each source in labeled boundary markers. It
 may contain private local instructions, so agentsmd writes it with owner-only
 permissions.
 
 Run "$PROGRAM_NAME sync" to choose a profile once per home directory.
-Work uses local files only. Personal pulls from your configured repository.
-Both build and install locally. Use separate accounts for different profiles.
+Sync pulls configured shared and active profile repositories, builds shared,
+profile and local instructions, then links skills from those three layers.
+Without repository settings, all sources stay local. Sync never pushes.
 
 Typical repository workflow:
   1. Run "$PROGRAM_NAME init <owner/name>" once on each computer.
@@ -144,7 +152,7 @@ config.toml, creates an empty AGENTS.local.md, then runs build and install.
 Each step shows what it will do and requires you to enter "yes". Options:
 --path FILE (default AGENTS.shared.md) and --checkout DIR.
 
-The build command combines AGENTS.shared.md followed by AGENTS.local.md without
+The build command combines shared, optional profile and local sources without
 changing their content. It shows the proposed change with "git diff --no-index"
 and only applies it after you enter the full word "yes". The diff may contain
 private local instructions.
@@ -180,7 +188,7 @@ Optional environment variables:
   AGENTSMD_UPDATE_URL   Override the self-update download URL
   XDG_CACHE_HOME        Override the default backup directory
 
-The init, commit, pull, personal sync, and self-update commands use the network.
+The init, commit, pull, sync, and self-update commands can use the network.
 EOF
 }
 
@@ -403,8 +411,32 @@ load_config() {
         die "configuration is not valid: $(display_path "$CONFIG_FILE")"
     fi
 
-    CONFIG_SHARED_REPOSITORY="$(config_value shared.repository 1)"
-    CONFIG_SHARED_PATH="$(config_value shared.path 1)"
+    if [[ -n "$PROFILE" ]]; then
+        PROFILE_REPOSITORY="$(config_value "$PROFILE.repository" 0)"
+        if [[ -n "$PROFILE_REPOSITORY" ]]; then
+            PROFILE_PATH="$(config_value "$PROFILE.path" 0)"
+            PROFILE_PATH="${PROFILE_PATH:-AGENTS.$PROFILE.md}"
+            CONFIG_SHARED_PATH="$PROFILE_PATH" validate_configured_relative_path
+            configured_checkout="$(config_value "$PROFILE.checkout" 0)"
+            PROFILE_CHECKOUT="$(expand_configured_checkout "${configured_checkout:-$HOME/agentsmd/repos/$PROFILE}")"
+        fi
+        CONFIG_SHARED_REPOSITORY="$(config_value shared.repository 0)"
+        if [[ -z "$CONFIG_SHARED_REPOSITORY" ]]; then return; fi
+        if [[ "$PROFILE" == work && "$(config_value shared.allowWork 0)" != true ]]; then
+            die 'review the shared repository first; work requires shared.allowWork = true'
+        fi
+        if [[ -n "$PROFILE_REPOSITORY" ]] && repository_urls_match "$PROFILE_REPOSITORY" "$CONFIG_SHARED_REPOSITORY"; then
+            die 'shared and profile repositories must be different'
+        fi
+    else
+        CONFIG_SHARED_REPOSITORY="$(config_value shared.repository 1)"
+    fi
+    if [[ -n "$PROFILE" ]]; then
+        CONFIG_SHARED_PATH="$(config_value shared.path 0)"
+        CONFIG_SHARED_PATH="${CONFIG_SHARED_PATH:-AGENTS.shared.md}"
+    else
+        CONFIG_SHARED_PATH="$(config_value shared.path 1)"
+    fi
     validate_configured_relative_path
     configured_checkout="$(config_value shared.checkout 0)"
 
@@ -560,6 +592,11 @@ validate_paths() {
         die "the generated file must be different from both source files"
     fi
 
+    if [[ -n "$PROFILE_SOURCE" ]]; then
+        if [[ "$PROFILE_SOURCE" == "$SHARED_FILE" || "$PROFILE_SOURCE" == "$LOCAL_FILE" || "$PROFILE_SOURCE" == "$OUTPUT_FILE" ]] || is_harness_path "$PROFILE_SOURCE"; then
+            die 'profile source must be separate from other sources and output files'
+        fi
+    fi
     for source_path in "$SHARED_FILE" "$LOCAL_FILE"; do
         if is_harness_path "$source_path"; then
             die "a source file cannot use a managed harness path: $source_path"
@@ -624,6 +661,19 @@ harness_entry_is_current() {
 validate_sources() {
     local failed=0
 
+    if [[ -n "$PROFILE" ]]; then
+        if [[ ! -f "$PROFILE_SOURCE" || ! -r "$PROFILE_SOURCE" || -L "$PROFILE_SOURCE" ]]; then
+            printf 'error: missing or linked profile source: %s\n' "$(display_path "$PROFILE_SOURCE")" >&2
+            failed=1
+        fi
+        if [[ -n "$PROFILE_REPOSITORY" ]]; then
+            if ! profile_git configured_shared_source_ready; then
+                printf 'error: %s checkout or remote does not match the configuration\n' "$PROFILE" >&2
+                failed=1
+            fi
+        fi
+    fi
+
     if [[ ! -f "$SHARED_FILE" || ! -r "$SHARED_FILE" ]]; then
         printf 'error: shared source is missing or unreadable: %s\n' "$(display_path "$SHARED_FILE")" >&2
         failed=1
@@ -638,10 +688,16 @@ validate_sources() {
 }
 
 command_code() {
-    local code_targets=("$SHARED_FILE" "$LOCAL_FILE")
+    local dir code_targets=("$SHARED_FILE")
 
     validate_sources || exit 1
-    if [[ -d "$SKILLS_DIR" && -r "$SKILLS_DIR" && -x "$SKILLS_DIR" ]]; then
+    if [[ -n "$PROFILE" ]]; then code_targets+=("$PROFILE_SOURCE"); fi
+    code_targets+=("$LOCAL_FILE")
+    if [[ -n "$PROFILE" ]]; then
+        for dir in "$SHARED_SKILLS" "$PROFILE_SKILLS" "$LOCAL_SKILLS"; do
+            if [[ -d "$dir" ]]; then code_targets+=("$dir"); fi
+        done
+    elif [[ -d "$SKILLS_DIR" && -r "$SKILLS_DIR" && -x "$SKILLS_DIR" ]]; then
         code_targets+=("$SKILLS_DIR")
     else
         printf 'warning: skipping missing or unreadable skills directory: %s\n' \
@@ -662,11 +718,10 @@ write_header() {
         printf -- '- `%s`: instructions shared across computers. It is tracked in %s. Commit and push changes with `agentsmd commit`.\n' \
             "$(display_path "$SHARED_FILE")" "$CONFIG_SHARED_REPOSITORY"
     else
-        if [[ "$PROFILE" == work ]]; then
-            printf -- '- `%s`: local work instructions for this computer.\n' "$(display_path "$SHARED_FILE")"
-        else
-            printf -- '- `%s`: instructions shared across computers.\n' "$(display_path "$SHARED_FILE")"
-        fi
+        printf -- '- `%s`: instructions shared across computers.\n' "$(display_path "$SHARED_FILE")"
+    fi
+    if [[ -n "$PROFILE" ]]; then
+        printf -- '- `%s`: %s instructions only.\n' "$(display_path "$PROFILE_SOURCE")" "$PROFILE"
     fi
     printf -- '- `%s`: machine-specific or private instructions. agentsmd never commits this file.\n\n' \
         "$(display_path "$LOCAL_FILE")"
@@ -681,6 +736,11 @@ write_candidate() {
         printf '<!-- BEGIN AGENTSMD SHARED SOURCE: ~/AGENTS.shared.md -->\n'
         cat "$SHARED_FILE"
         printf '\n<!-- END AGENTSMD SHARED SOURCE: ~/AGENTS.shared.md -->\n\n'
+        if [[ -n "$PROFILE" ]]; then
+            printf '<!-- BEGIN AGENTSMD PROFILE SOURCE: %s -->\n' "$PROFILE"
+            cat "$PROFILE_SOURCE"
+            printf '\n<!-- END AGENTSMD PROFILE SOURCE: %s -->\n\n' "$PROFILE"
+        fi
         printf '<!-- BEGIN AGENTSMD LOCAL SOURCE: ~/AGENTS.local.md -->\n'
         cat "$LOCAL_FILE"
         printf '\n<!-- END AGENTSMD LOCAL SOURCE: ~/AGENTS.local.md -->\n'
@@ -864,7 +924,8 @@ write_service_watch_paths() {
     local candidate_paths=("$SHARED_FILE" "$LOCAL_FILE")
     local unique_paths=("")
 
-    for source_path in "$SHARED_FILE" "$LOCAL_FILE"; do
+    if [[ -n "$PROFILE_SOURCE" ]]; then candidate_paths+=("$PROFILE_SOURCE"); fi
+    for source_path in "${candidate_paths[@]}"; do
         resolved_path="$(resolve_path "$source_path" || true)"
         normalized_source_path="$(
             cd -P "$(dirname "$source_path")" 2>/dev/null && \
@@ -1290,7 +1351,7 @@ confirm_commit() {
     cat <<'EOF'
 
 Do you want to commit and push this change?
-  agentsmd will commit only the configured shared source file.
+  agentsmd will commit only the instruction file shown above.
   Only "yes" will be accepted to approve.
 
 EOF
@@ -1677,14 +1738,22 @@ command_status() {
         else
             printf '⚠️  Managed shared source is not ready; check the configured checkout and remote\n'
         fi
-    elif [[ "$PROFILE" == work ]]; then
-        printf '✅ Local work sources only\n'
+    elif [[ -n "$PROFILE" ]]; then
+        printf '   Shared:     local files\n'
     elif [[ -e "$CONFIG_FILE" || -L "$CONFIG_FILE" ]]; then
         printf '⚠️  Config could not be loaded: %s\n' "$(display_path "$CONFIG_FILE")"
     else
         printf 'ℹ️  Not configured: %s\n' "$(display_path "$CONFIG_FILE")"
     fi
 
+    if [[ -n "$PROFILE" ]]; then
+        printf '   %s repository: %s\n' "$PROFILE" "${PROFILE_REPOSITORY:-local files}"
+        printf '\nSkills\n'
+        skill_status shared "$SHARED_SKILLS"
+        skill_status "$PROFILE" "$PROFILE_SKILLS"
+        skill_status local "$LOCAL_SKILLS"
+        external_skills
+    fi
     printf '\nSources\n'
     if [[ -f "$SHARED_FILE" && -r "$SHARED_FILE" ]]; then
         printf '✅ Shared: %s\n' "$(display_path "$SHARED_FILE")"
@@ -1692,14 +1761,20 @@ command_status() {
         printf 'ℹ️  Shared not defined: %s\n' "$(display_path "$SHARED_FILE")"
     fi
 
+    if [[ -n "$PROFILE" ]]; then
+        if [[ -f "$PROFILE_SOURCE" && -r "$PROFILE_SOURCE" && ! -L "$PROFILE_SOURCE" ]]; then
+            printf '✅ %s: %s\n' "$PROFILE" "$(display_path "$PROFILE_SOURCE")"
+        else
+            printf '❌ Missing %s: %s\n' "$PROFILE" "$(display_path "$PROFILE_SOURCE")"
+        fi
+    fi
     if [[ -f "$LOCAL_FILE" && -r "$LOCAL_FILE" ]]; then
         printf '✅ Local:  %s\n' "$(display_path "$LOCAL_FILE")"
     else
         printf 'ℹ️  Local not defined:  %s\n' "$(display_path "$LOCAL_FILE")"
     fi
 
-    if [[ -f "$SHARED_FILE" && -r "$SHARED_FILE" && \
-          -f "$LOCAL_FILE" && -r "$LOCAL_FILE" ]]; then
+    if validate_sources 2>/dev/null; then
         sources_ready=1
     fi
 
@@ -2304,6 +2379,14 @@ command_service_doctor() {
         doctor_check "❌" "shared source is missing or unreadable: $(display_path "$SHARED_FILE")"
         failed=1
     fi
+    if [[ -n "$PROFILE" ]]; then
+        if [[ -f "$PROFILE_SOURCE" && -r "$PROFILE_SOURCE" && ! -L "$PROFILE_SOURCE" ]]; then
+            doctor_check "✅" "profile source is readable: $(display_path "$PROFILE_SOURCE")"
+        else
+            doctor_check "❌" "profile source is missing or linked: $(display_path "$PROFILE_SOURCE")"
+            failed=1
+        fi
+    fi
     if [[ -f "$LOCAL_FILE" && -r "$LOCAL_FILE" ]]; then
         doctor_check "✅" "local source is readable: $(display_path "$LOCAL_FILE")"
     else
@@ -2581,69 +2664,201 @@ load_profile() {
     fi
 }
 
-check_work_sources() {
-    [[ "$CONFIG_SHARED_ACTIVE" == 0 ]] || die 'work requires local files, but a shared repository is configured'
-    [[ ! -L "$SHARED_FILE" && ! -L "$LOCAL_FILE" ]] || die 'work requires local source files, not symlinks'
-}
-
-command_sync() {
-    local choice="${1:-$PROFILE}" repository source bootstrap=""
+select_profile() {
+    local choice="${1:-$PROFILE}"
     [[ $# -le 1 ]] || die 'usage: agentsmd sync [work|personal]'
     if [[ -z "$choice" ]]; then
-        printf 'Choose a profile for this home directory: work (local) or personal (repository): '
+        printf 'Choose a profile for this home directory (work or personal): '
         IFS= read -r choice || die 'specify agentsmd sync work or agentsmd sync personal'
     fi
     case "$choice" in
-        work) check_work_sources ;;
-        personal) ;;
+        work|personal) ;;
         *) die 'usage: agentsmd sync [work|personal]' ;;
     esac
     if [[ -n "$PROFILE" && "$choice" != "$PROFILE" ]]; then
         die "this home directory is set to $PROFILE; use a separate account for $choice"
     fi
-    if [[ "$choice" == personal && "$CONFIG_SHARED_ACTIVE" == 0 ]]; then
-        if [[ -e "$SHARED_FILE" || -L "$SHARED_FILE" || -e "$LOCAL_FILE" || -L "$LOCAL_FILE" ]]; then
-            die 'unmanaged instructions found; review them before configuring a personal repository with agentsmd init'
-        fi
-        printf 'Personal repository (owner/name or Git URL): '
-        IFS= read -r repository || die 'a personal repository is required'
-        [[ -n "$repository" && "$repository" != -* ]] || die 'a personal repository is required'
-    fi
-
+    PROFILE="$choice"
     SYNC_ACTIVE=1
-    printf 'Sync profile: %s\n' "$choice"
-    if [[ -z "$PROFILE" ]]; then
-        # Never replace a choice made by another first-run process.
-        (set -C; printf '%s\n' "$choice" >"$PROFILE_FILE") || die 'could not save ~/.agentsmd-profile'
-        PROFILE="$choice"
+}
+
+set_layer_paths() {
+    if [[ -f "$OUTPUT_FILE" ]] && grep -q '^<!-- BEGIN AGENTSMD PROFILE SOURCE: ' "$OUTPUT_FILE" &&
+       ! grep -Fxq "<!-- BEGIN AGENTSMD PROFILE SOURCE: $PROFILE -->" "$OUTPUT_FILE"; then
+        die 'the generated file belongs to another profile; use a separate home directory'
     fi
-    if [[ "$PROFILE" == work ]]; then
-        for source in "$SHARED_FILE" "$LOCAL_FILE"; do
-            if [[ ! -e "$source" ]]; then
-                mkdir -p "$(dirname "$source")"
-                (set -C; : >"$source")
+    PROFILE_SOURCE="$HOME/AGENTS.$PROFILE.md"
+    if [[ -n "$PROFILE_REPOSITORY" ]]; then
+        PROFILE_SOURCE="$PROFILE_CHECKOUT/$PROFILE_PATH"
+        if [[ "$PROFILE_CHECKOUT" == "$CONFIG_SHARED_CHECKOUT" ]]; then
+            die 'shared and profile checkouts must be separate'
+        fi
+    fi
+    SHARED_SKILLS="${CONFIG_SHARED_CHECKOUT:-$HOME/agentsmd/shared}/skills"
+    PROFILE_SKILLS="${PROFILE_CHECKOUT:-$HOME/agentsmd/$PROFILE}/skills"
+    if [[ -L "$SHARED_FILE" || -L "$PROFILE_SOURCE" || -L "$LOCAL_FILE" ]]; then
+        die 'profile builds require regular source files; check the configured repositories'
+    fi
+    if [[ "$CONFIG_SHARED_ACTIVE" == 1 && "$SHARED_FILE" != "$CONFIG_SHARED_TARGET" ]]; then
+        die 'shared source differs from the configured checkout; refresh the service configuration'
+    fi
+    if [[ "$PROFILE" == personal && ! -e "$PROFILE_FILE" && ! -e "$CONFIG_FILE" && ( -s "$SHARED_FILE" || -s "$LOCAL_FILE" ) ]]; then
+        die 'unmanaged instructions found; review the files before saving personal in ~/.agentsmd-profile'
+    fi
+}
+
+# Scope the existing repository operations to the selected profile, so a
+# profile pull or commit cannot change the shared repository's settings.
+profile_git() {
+    [[ -n "$PROFILE_REPOSITORY" ]] || die 'no repository configured for the active profile'
+    local CONFIG_SHARED_ACTIVE=1 CONFIG_SHARED_REPOSITORY="$PROFILE_REPOSITORY"
+    local CONFIG_SHARED_CHECKOUT="$PROFILE_CHECKOUT" CONFIG_SHARED_PATH="$PROFILE_PATH"
+    local CONFIG_SHARED_TARGET="$PROFILE_SOURCE"
+    "$@"
+}
+
+sync_repository() {
+    if [[ ! -e "$CONFIG_SHARED_CHECKOUT" && ! -L "$CONFIG_SHARED_CHECKOUT" ]]; then
+        printf 'Clone %s into %s?\n' "$CONFIG_SHARED_REPOSITORY" "$(display_path "$CONFIG_SHARED_CHECKOUT")"
+        confirm_apply || die 'clone cancelled'
+        mkdir -p "$(dirname "$CONFIG_SHARED_CHECKOUT")"
+        git clone --quiet -- "$CONFIG_SHARED_REPOSITORY" "$CONFIG_SHARED_CHECKOUT"
+    else
+        command_pull
+    fi
+    validate_configured_shared_source
+    [[ ! -L "$CONFIG_SHARED_TARGET" ]] || die 'linked instruction sources are not supported'
+}
+
+skill_status() {
+    local skill count=0
+    for skill in "$2"/*; do
+        if [[ -f "$skill/SKILL.md" ]]; then count=$((count + 1)); fi
+    done
+    printf '   %-10s %3d  %s\n' "$1" "$count" "$(display_path "$2")"
+}
+
+external_skills() {
+    local link name names=""
+    for link in "$SKILLS_DIR"/*; do
+        [[ -f "$link/SKILL.md" ]] || continue
+        name="${link##*/}"
+        if [[ -L "$link" && ( "$link" -ef "$SHARED_SKILLS/$name" || "$link" -ef "$PROFILE_SKILLS/$name" || "$link" -ef "$LOCAL_SKILLS/$name" ) ]]; then
+            continue
+        fi
+        names="${names:+$names, }$name"
+    done
+    if [[ -n "$names" ]]; then printf '   Unmanaged: %s\n' "$names"; fi
+}
+
+managed_skill_link() {
+    local link="$1" source name="${1##*/}"
+    [[ -L "$link" ]] || return 1
+    source="$(readlink "$link")"
+    [[ "$source" == "$SHARED_SKILLS/$name" || "$source" == "$PROFILE_SKILLS/$name" || "$source" == "$LOCAL_SKILLS/$name" ]]
+}
+
+# Build a complete plan before touching discovery links. A directory on disk
+# also catches names that collide only on case-insensitive filesystems.
+plan_skills() {
+    local plan="$1" dir skill name link harness target
+    [[ ! -L "$SKILLS_DIR" ]] || die "linked discovery directory: $SKILLS_DIR"
+    for dir in "$SHARED_SKILLS" "$PROFILE_SKILLS" "$LOCAL_SKILLS"; do
+        [[ ! -L "$dir" ]] || die "linked skill root: $dir"
+        for skill in "$dir"/*; do
+            [[ -f "$skill/SKILL.md" ]] || continue
+            [[ ! -L "$skill" && ! -L "$skill/SKILL.md" ]] || die "linked skill source: $skill"
+            name="${skill##*/}"
+            [[ ! -L "$plan/$name" ]] || die "duplicate skill $name: $(readlink "$plan/$name") and $skill"
+            ln -s "$skill" "$plan/$name"
+            link="$SKILLS_DIR/$name"
+            if [[ -e "$link" || -L "$link" ]]; then
+                if ! managed_skill_link "$link"; then
+                    die "skill conflict: $link already exists; move the existing skill aside before syncing"
+                fi
+            fi
+            for harness in "${HARNESS_PATHS[@]}"; do
+                target="${harness%/*}/skills/$name"
+                if [[ -e "$target" || -L "$target" ]]; then
+                    [[ -L "$target" && ( "$target" -ef "$skill" || "$(readlink "$target")" == "$link" ) ]] || die "skill conflict: $target already exists"
+                fi
+            done
+        done
+    done
+}
+
+install_skills() {
+    local plan="$1" link source name harness target
+    mkdir -p "$SKILLS_DIR"
+    for link in "$SKILLS_DIR"/*; do
+        [[ -L "$link" ]] || continue
+        name="${link##*/}"
+        if [[ -L "$plan/$name" && "$link" -ef "$plan/$name" ]]; then continue; fi
+        # Only prune links into our own layer directories. Leave independent
+        # installations, including third-party symlinks, alone.
+        managed_skill_link "$link" || continue
+        for harness in "${HARNESS_PATHS[@]}"; do
+            target="${harness%/*}/skills/$name"
+            if [[ -L "$target" && "$(readlink "$target")" == "$link" ]]; then rm "$target"; fi
+        done
+        rm "$link"
+    done
+    for source in "$plan"/*; do
+        [[ -L "$source" ]] || continue
+        name="${source##*/}"
+        link="$SKILLS_DIR/$name"
+        if [[ ! -L "$link" ]]; then ln -s "$(readlink "$source")" "$link"; fi
+        for harness in "${HARNESS_PATHS[@]}"; do
+            target="${harness%/*}/skills/$name"
+            if [[ ! -L "$target" ]]; then
+                mkdir -p "${target%/*}"
+                ln -s "$link" "$target"
             fi
         done
-        command_build
-        command_install
-        bootstrap="$HOME/.agents/bin/bootstrap"
-    else
-        if [[ "$CONFIG_SHARED_ACTIVE" == 0 ]]; then
-            command_init "$repository"
-        else
-            command_pull
-            command_build
-            command_install
-        fi
-        bootstrap="$CONFIG_SHARED_CHECKOUT/bin/bootstrap"
+    done
+}
+
+command_sync() {
+    local source plan
+    printf 'Sync profile: %s\n' "$PROFILE"
+    if [[ "$CONFIG_SHARED_ACTIVE" == 1 ]]; then sync_repository; fi
+    if [[ -n "$PROFILE_REPOSITORY" ]]; then profile_git sync_repository; fi
+    plan="$(new_temp_dir)"
+    TEMP_PATHS+=("$plan")
+    plan_skills "$plan"
+    if [[ ! -e "$PROFILE_FILE" ]]; then
+        (set -C; printf '%s\n' "$PROFILE" >"$PROFILE_FILE") || die 'could not save ~/.agentsmd-profile'
+    elif [[ "$(cat "$PROFILE_FILE")" != "$PROFILE" ]]; then
+        die 'profile changed during sync'
     fi
-    if [[ -f "$bootstrap" && -x "$bootstrap" && ! -L "$bootstrap" ]]; then
-        printf '\nOptional: run %s to refresh skills.\n' "$(display_path "$bootstrap")"
-        if confirm_apply; then
-            "$bootstrap" --skip-git-prompts
-        else
-            printf '\nSkipped skill refresh.\n'
+    if [[ ! -e "$CONFIG_FILE" && ! -L "$CONFIG_FILE" ]]; then
+        mkdir -p "$(dirname "$CONFIG_FILE")"
+        (set -C; cat >"$CONFIG_FILE" <<EOF
+# Leave a section commented out to keep its instructions and skills local.
+# [shared]
+# repository = "https://github.com/OWNER/COMMON.git"
+# allowWork = true
+# [$PROFILE]
+# repository = "https://github.com/OWNER/PROFILE.git"
+EOF
+        )
+    fi
+    for source in "$SHARED_FILE" "$PROFILE_SOURCE" "$LOCAL_FILE"; do
+        if [[ ! -e "$source" ]]; then
+            mkdir -p "$(dirname "$source")"
+            (set -C; : >"$source")
         fi
+    done
+    mkdir -p "$LOCAL_SKILLS"
+    if [[ -z "$PROFILE_REPOSITORY" ]]; then mkdir -p "$PROFILE_SKILLS"; fi
+    if [[ "$CONFIG_SHARED_ACTIVE" == 0 ]]; then mkdir -p "$SHARED_SKILLS"; fi
+    command_build
+    command_install
+    install_skills "$plan"
+    printf 'Skills linked for shared, %s and local.\n' "$PROFILE"
+    if [[ -f "$SERVICE_PLIST" ]] && command -v launchctl >/dev/null && service_is_loaded &&
+       [[ "$(plutil -extract ProgramArguments.1 raw -o - "$SERVICE_PLIST" 2>/dev/null || true)" == "$(service_program_path)" ]]; then
+        command_service_install
     fi
 }
 
@@ -2658,12 +2873,11 @@ main() {
             ;;
         *)
             load_profile
+            if [[ "$command" == sync ]]; then select_profile "${@:2}"; fi
             load_config
-            if [[ "$PROFILE" == work ]]; then
-                case "$command" in
-                    init|pull|commit) die 'work profile is local only; use agentsmd sync' ;;
-                esac
-                check_work_sources
+            if [[ -n "$PROFILE" ]]; then
+                [[ "$command" != init ]] || die 'use agentsmd sync and configure repositories in config.toml for a profile'
+                set_layer_paths
             fi
             ;;
     esac
@@ -2686,8 +2900,7 @@ main() {
 
     case "$command" in
         sync)
-            shift
-            command_sync "$@"
+            command_sync
             ;;
         status)
             command_status
@@ -2699,7 +2912,11 @@ main() {
             command_build
             ;;
         commit)
-            command_commit "${2:-}"
+            if [[ "${2:-}" == profile ]]; then
+                profile_git command_commit
+            else
+                command_commit "${2:-}"
+            fi
             ;;
         pull)
             command_pull

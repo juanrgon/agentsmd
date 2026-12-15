@@ -642,7 +642,7 @@ new_init_home() {
 
 test_sync_work() {
     local home="$TEST_ROOT/sync-work/home" output
-    CURRENT_TEST="work sync remembers the prompt and never uses a repository"
+    CURRENT_TEST="work sync remembers the prompt and defaults to local files"
     mkdir -p "$home"
     output="$(printf 'work\nyes\nyes\n' | HOME="$home" "$AGENTSMD" sync)"
     assert_contains "$output" 'Choose a profile'
@@ -653,8 +653,8 @@ test_sync_work() {
     assert_contains "$(cat "$home/AGENTS.md")" 'local work note'
     if HOME="$home" "$AGENTSMD" sync personal </dev/null 2>/dev/null; then fail 'cross-profile sync allowed'; fi
     if HOME="$home" "$AGENTSMD" init /unused </dev/null 2>/dev/null; then fail 'work init allowed'; fi
-    [[ ! -e "$home/agentsmd/config.toml" ]] || fail 'work created repository config'
-    assert_contains "$(HOME="$home" "$AGENTSMD" status)" 'Local work sources only'
+    [[ -f "$home/AGENTS.work.md" && -f "$home/agentsmd/config.toml" ]] || fail 'missing work source or config'
+    assert_contains "$(HOME="$home" "$AGENTSMD" status)" 'work repository: local files'
     pass
 }
 
@@ -662,7 +662,9 @@ test_sync_personal() {
     local home base="$TEST_ROOT/sync-personal" output
     CURRENT_TEST="personal sync sets up a repository and pulls only after approval"
     home="$(new_init_home sync-personal)"
-    printf '%s\nyes\nyes\nyes\n' "$base/remote.git" | HOME="$home" "$AGENTSMD" sync personal >/dev/null
+    mkdir -p "$home/agentsmd"
+    printf '[personal]\nrepository = "%s"\npath = "AGENTS.shared.md"\n' "$base/remote.git" >"$home/agentsmd/config.toml"
+    printf 'yes\nyes\nyes\n' | HOME="$home" "$AGENTSMD" sync personal >/dev/null
     printf 'private local note\n' >"$home/AGENTS.local.md"
     printf 'incoming note\n' >"$base/seed/AGENTS.shared.md"
     git -C "$base/seed" commit -qam 'Update shared note'
@@ -687,6 +689,90 @@ test_sync_rejects_mixed_sources() {
     home="$(new_commit_home sync-configured)"
     if HOME="$home" "$AGENTSMD" sync work 2>/dev/null; then fail 'accepted configured checkout'; fi
     [[ ! -e "$home/.agentsmd-profile" ]] || fail 'saved conflicting profile'
+    pass
+}
+
+test_profile_layers() {
+    local home base="$TEST_ROOT/layers" layer output
+    CURRENT_TEST="build, code, and service use shared, active profile and local sources in order"
+    home="$(new_home layers)"
+    printf 'profile instructions\n' >"$home/AGENTS.work.md"
+    printf 'must stay out\n' >"$home/AGENTS.personal.md"
+    for layer in shared work personal local; do
+        mkdir -p "$home/agentsmd/$layer/skills/$layer"
+        printf 'skill %s\n' "$layer" >"$home/agentsmd/$layer/skills/$layer/SKILL.md"
+    done
+    printf 'yes\nyes\n' | HOME="$home" "$AGENTSMD" sync work >/dev/null
+    output="$(grep '^[a-z]* instructions$' "$home/AGENTS.md")"
+    [[ "$output" == $'shared instructions\nprofile instructions\nlocal instructions' ]] || fail 'wrong instruction order'
+    if grep -q 'must stay out' "$home/AGENTS.md"; then fail 'included inactive instructions'; fi
+    for layer in shared work local; do
+        [[ -f "$home/.copilot/skills/$layer/SKILL.md" ]] || fail "missing $layer skill"
+    done
+    [[ ! -e "$home/.agents/skills/personal" ]] || fail 'inactive skill exposed'
+    make_fake_code "$base/bin"
+    FAKE_CODE_LOG="$base/code.log" PATH="$base/bin:$PATH" HOME="$home" "$AGENTSMD" code
+    output="$(cat "$base/code.log")"
+    assert_contains "$output" "arg=$home/AGENTS.work.md"
+    for layer in shared work local; do assert_contains "$output" "arg=$home/agentsmd/$layer/skills"; done
+    printf 'new work note\n' >"$home/AGENTS.work.md"
+    HOME="$home" "$AGENTSMD" service run >/dev/null
+    assert_contains "$(cat "$home/AGENTS.md")" 'new work note'
+    printf 'personal\n' >"$home/.agentsmd-profile"
+    if HOME="$home" "$AGENTSMD" sync </dev/null 2>/dev/null; then fail 'switched profile over existing setup'; fi
+    pass
+}
+
+test_two_repositories() {
+    local home base="$TEST_ROOT/both" work="$TEST_ROOT/work-layer" layer output
+    CURRENT_TEST="sync pulls both configured repositories and ignores inactive settings"
+    home="$(new_commit_home both)"
+    new_commit_home work-layer >/dev/null
+    printf 'allowWork = true\n[work]\nrepository = "%s"\npath = "other.md"\n[personal]\nrepository = "/does-not-exist"\n' "$work/remote.git" >>"$home/agentsmd/config.toml"
+    printf 'yes\nyes\nyes\n' | HOME="$home" "$AGENTSMD" sync work >/dev/null
+    for layer in "$base" "$work"; do
+        mkdir -p "$layer/seed/skills/${layer##*/}"
+        printf 'from %s\n' "${layer##*/}" >"$layer/seed/skills/${layer##*/}/SKILL.md"
+        printf 'updated %s\n' "${layer##*/}" | tee "$layer/seed/AGENTS.shared.md" >"$layer/seed/other.md"
+        git -C "$layer/seed" add .
+        git -C "$layer/seed" commit -qm 'Add skill and update instructions'
+        git -C "$layer/seed" push -q
+    done
+    printf 'yes\nyes\nyes\n' | HOME="$home" "$AGENTSMD" sync >/dev/null
+    output="$(cat "$home/AGENTS.md")"
+    for layer in both work-layer; do
+        assert_contains "$output" "updated $layer"
+        [[ -f "$home/.codex/skills/$layer/SKILL.md" ]] || fail "missing skill: $layer"
+    done
+    [[ ! -d "$home/agentsmd/repos/personal" ]] || fail 'cloned inactive repo'
+    git -C "$home/agentsmd/repos/work" config user.name 'Agentsmd Test'
+    git -C "$home/agentsmd/repos/work" config user.email 'agentsmd-test@example.com'
+    printf 'work edit\n' >"$home/agentsmd/repos/work/other.md"
+    printf 'shared draft\n' >"$home/AGENTS.shared.md"
+    HOME="$home" "$AGENTSMD" commit profile <<<yes >/dev/null
+    [[ "$(git --git-dir="$work/remote.git" show main:other.md)" == 'work edit' ]] || fail 'profile edit not published'
+    [[ "$(git --git-dir="$base/remote.git" show main:AGENTS.shared.md)" == 'updated both' ]] || fail 'published shared draft with profile'
+    pass
+}
+
+test_skill_conflicts() {
+    local home="$TEST_ROOT/skills/home" output
+    CURRENT_TEST="skill collisions leave existing files and links intact; deleted skills are unlinked"
+    mkdir -p "$home/agentsmd/shared/skills/example" "$home/.agents/skills/unmanaged"
+    touch "$home/agentsmd/shared/skills/example/SKILL.md" "$home/.agents/skills/unmanaged/SKILL.md"
+    printf 'yes\nyes\n' | HOME="$home" "$AGENTSMD" sync work >/dev/null
+    mkdir -p "$home/agentsmd/local/skills/example"
+    touch "$home/agentsmd/local/skills/example/SKILL.md"
+    if output="$(HOME="$home" "$AGENTSMD" sync </dev/null 2>&1)"; then fail 'duplicate accepted'; fi
+    assert_contains "$output" 'duplicate skill example'
+    [[ "$home/.claude/skills/example" -ef "$home/agentsmd/shared/skills/example" ]] || fail 'existing link changed'
+    rm "$home/agentsmd/shared/skills/example/SKILL.md"
+    HOME="$home" "$AGENTSMD" sync </dev/null >/dev/null
+    [[ "$home/.claude/skills/example" -ef "$home/agentsmd/local/skills/example" ]] || fail 'skill did not move between layers'
+    rm "$home/agentsmd/local/skills/example/SKILL.md"
+    HOME="$home" "$AGENTSMD" sync </dev/null >/dev/null
+    [[ ! -L "$home/.claude/skills/example" && ! -L "$home/.agents/skills/example" ]] || fail 'stale skill links'
+    [[ -f "$home/.agents/skills/unmanaged/SKILL.md" ]] || fail 'removed unmanaged skill'
     pass
 }
 
@@ -2012,10 +2098,13 @@ test_status_summarizes_service_state() {
     pass
 }
 
-printf '1..46\n'
+printf '1..52\n'
 test_sync_work
 test_sync_personal
 test_sync_rejects_mixed_sources
+test_profile_layers
+test_two_repositories
+test_skill_conflicts
 test_code_opens_overridden_sources_and_skills_once
 test_code_uses_repository_backed_shared_source
 test_code_rejects_missing_inputs
