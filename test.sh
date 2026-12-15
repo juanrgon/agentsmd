@@ -640,6 +640,56 @@ new_init_home() {
     printf '%s' "$home"
 }
 
+test_sync_work() {
+    local home="$TEST_ROOT/sync-work/home" output
+    CURRENT_TEST="work sync remembers the prompt and never uses a repository"
+    mkdir -p "$home"
+    output="$(printf 'work\nyes\nyes\n' | HOME="$home" "$AGENTSMD" sync)"
+    assert_contains "$output" 'Choose a profile'
+    [[ -f "$home/AGENTS.local.md" && -f "$home/AGENTS.shared.md" && -L "$home/.codex/AGENTS.md" ]] || fail 'missing work setup'
+    printf 'local work note\n' >"$home/AGENTS.local.md"
+    output="$(HOME="$home" "$AGENTSMD" sync <<<yes)"
+    assert_contains "$output" 'Sync profile: work'
+    assert_contains "$(cat "$home/AGENTS.md")" 'local work note'
+    if HOME="$home" "$AGENTSMD" sync personal </dev/null 2>/dev/null; then fail 'cross-profile sync allowed'; fi
+    if HOME="$home" "$AGENTSMD" init /unused </dev/null 2>/dev/null; then fail 'work init allowed'; fi
+    [[ ! -e "$home/agentsmd/config.toml" ]] || fail 'work created repository config'
+    assert_contains "$(HOME="$home" "$AGENTSMD" status)" 'Local work sources only'
+    pass
+}
+
+test_sync_personal() {
+    local home base="$TEST_ROOT/sync-personal" output
+    CURRENT_TEST="personal sync sets up a repository and pulls only after approval"
+    home="$(new_init_home sync-personal)"
+    printf '%s\nyes\nyes\nyes\n' "$base/remote.git" | HOME="$home" "$AGENTSMD" sync personal >/dev/null
+    printf 'private local note\n' >"$home/AGENTS.local.md"
+    printf 'incoming note\n' >"$base/seed/AGENTS.shared.md"
+    git -C "$base/seed" commit -qam 'Update shared note'
+    git -C "$base/seed" push -q
+    if HOME="$home" "$AGENTSMD" sync <<<no >/dev/null; then fail 'cancelled pull succeeded'; fi
+    if grep -q 'private local note' "$home/AGENTS.md"; then fail 'built after cancelled pull'; fi
+    output="$(printf 'yes\nyes\n' | HOME="$home" "$AGENTSMD" sync)"
+    assert_contains "$output" 'Sync profile: personal'
+    assert_contains "$(cat "$home/AGENTS.md")" 'incoming note'
+    assert_contains "$(cat "$home/AGENTS.md")" 'private local note'
+    if HOME="$home" "$AGENTSMD" sync work </dev/null 2>/dev/null; then fail 'work accepted a repository'; fi
+    pass
+}
+
+test_sync_rejects_mixed_sources() {
+    local home
+    CURRENT_TEST="sync refuses incompatible setups before saving a profile"
+    home="$(new_home sync-mixed)"
+    if HOME="$home" "$AGENTSMD" sync personal </dev/null 2>/dev/null; then fail 'reused unmanaged work files'; fi
+    if HOME="$home" "$AGENTSMD" sync invalid 2>/dev/null; then fail 'accepted invalid profile'; fi
+    [[ ! -e "$home/.agentsmd-profile" ]] || fail 'saved rejected profile'
+    home="$(new_commit_home sync-configured)"
+    if HOME="$home" "$AGENTSMD" sync work 2>/dev/null; then fail 'accepted configured checkout'; fi
+    [[ ! -e "$home/.agentsmd-profile" ]] || fail 'saved conflicting profile'
+    pass
+}
+
 test_init_sets_up_a_new_computer() {
     local home
     local base="$TEST_ROOT/init-new"
@@ -1963,6 +2013,9 @@ test_status_summarizes_service_state() {
 }
 
 printf '1..46\n'
+test_sync_work
+test_sync_personal
+test_sync_rejects_mixed_sources
 test_code_opens_overridden_sources_and_skills_once
 test_code_uses_repository_backed_shared_source
 test_code_rejects_missing_inputs

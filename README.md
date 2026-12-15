@@ -14,7 +14,31 @@ This installs `agentsmd` to `~/.local/bin`. An existing command is backed up
 with a UTC timestamp before it is replaced. The installer uses GitHub's API so
 a just-pushed version is downloaded instead of an older raw branch response.
 
-## Set up a computer
+## Choose a profile
+
+Run `agentsmd sync` to choose `work` or `personal`. You can also run
+`agentsmd sync work` or `agentsmd sync personal` on the first run. The command
+saves the choice in `~/.agentsmd-profile`. Check it with `agentsmd status`.
+
+- **Work** creates missing `~/AGENTS.shared.md` and `~/AGENTS.local.md` files
+  locally. It refuses repository config, linked sources, `init`, `pull`, and
+  `commit`. Keep a separate backup of these files and your work skills.
+- **Personal** uses the repository in `~/agentsmd/config.toml`. On a new machine
+  it asks for a repository and runs `init`. Later syncs fetch changes for
+  review. Sync never pushes. If you already have unmanaged instructions, review
+  them before using `init` to connect a repository.
+
+Both profiles build `~/AGENTS.md` and repair agent links on this computer.
+If available, sync offers to run `~/.agents/bin/bootstrap` for work or
+`bin/bootstrap` from the personal checkout to refresh skills. Only approve
+scripts you trust. Skip this step to sync instructions alone.
+
+Each home directory has one profile because the agents share the same files
+and skill directories. A mismatched profile stops the sync. Use separate OS
+accounts if you need both on one computer. Existing setups keep working
+without a profile until you run `sync`.
+
+## Set up a repository manually
 
 ```bash
 agentsmd init <owner>/<repository> --checkout ~/github.com/<owner>/<repository>
