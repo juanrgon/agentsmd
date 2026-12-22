@@ -95,6 +95,7 @@ able to log in. If you use the GitHub CLI, run `gh auth setup-git` first.
 ```bash
 agentsmd init <owner>/<repository>
 agentsmd status
+agentsmd skills
 agentsmd code
 agentsmd build
 agentsmd commit
@@ -107,6 +108,10 @@ agentsmd service install
 - `status` shows the configured shared repository, uncommitted shared changes,
   source files, whether `~/AGENTS.md` is current, the harness links, and
   whether the background service is running.
+- `skills` (or `skill`) prints each skill name once, in alphabetical order.
+  It lists skills in `~/.agents/skills/`, including independent installs.
+  With a profile, it also lists shared, active profile and local skills you
+  haven't synced yet.
 - Without a profile, `code` opens the shared and local sources plus `~/.agents/skills` in
   one VS Code CLI invocation. If the skills folder is missing, it warns and
   opens the sources. It does not open the generated `~/AGENTS.md`.

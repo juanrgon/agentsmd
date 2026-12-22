@@ -755,6 +755,30 @@ test_two_repositories() {
     pass
 }
 
+test_skills() {
+    local home output layer
+    CURRENT_TEST="skills lists each active and unmanaged skill once without syncing"
+    home="$(new_home list-skills)"
+    output="$(HOME="$home" "$AGENTSMD" skills)"
+    [[ -z "$output" ]] || fail 'expected an empty list'
+
+    mkdir -p "$home/.agents/skills/extra" "$home/.agents/skills/incomplete"
+    touch "$home/.agents/skills/extra/SKILL.md"
+    for layer in shared work personal local; do
+        mkdir -p "$home/agentsmd/$layer/skills/$layer"
+        touch "$home/agentsmd/$layer/skills/$layer/SKILL.md"
+    done
+    output="$(HOME="$home" "$AGENTSMD" skill)"
+    [[ "$output" == extra ]] || fail "wrong list without a profile: $output"
+
+    printf 'work\n' >"$home/.agentsmd-profile"
+    ln -s "$home/agentsmd/shared/skills/shared" "$home/.agents/skills/shared"
+    output="$(HOME="$home" "$AGENTSMD" skills)"
+    [[ "$output" == $'extra\nlocal\nshared\nwork' ]] || fail "wrong skill list: $output"
+    [[ ! -e "$home/.agents/skills/work" ]] || fail 'listing skills created a link'
+    pass
+}
+
 test_skill_conflicts() {
     local home="$TEST_ROOT/skills/home" output
     CURRENT_TEST="skill collisions leave existing files and links intact; deleted skills are unlinked"
@@ -2098,12 +2122,13 @@ test_status_summarizes_service_state() {
     pass
 }
 
-printf '1..52\n'
+printf '1..53\n'
 test_sync_work
 test_sync_personal
 test_sync_rejects_mixed_sources
 test_profile_layers
 test_two_repositories
+test_skills
 test_skill_conflicts
 test_code_opens_overridden_sources_and_skills_once
 test_code_uses_repository_backed_shared_source
