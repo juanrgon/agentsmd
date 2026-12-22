@@ -109,6 +109,7 @@ Commands:
   init         Set up this computer from a shared repository
   sync         Refresh this computer: agentsmd sync [work|personal]
   status       Show shared-source, generated-file, link, and service state
+  skills       List skill names alphabetically, one per line (alias: skill)
   code         Open the editable sources and canonical skills in VS Code
   build        Show the proposed AGENTS.md diff and apply it after approval
   commit       Review and push the shared source, or use commit profile
@@ -2730,6 +2731,21 @@ sync_repository() {
     [[ ! -L "$CONFIG_SHARED_TARGET" ]] || die 'linked instruction sources are not supported'
 }
 
+command_skills() {
+    local dir skill
+    local dirs=("$SKILLS_DIR")
+    if [[ -n "$PROFILE" ]]; then
+        dirs+=("$SHARED_SKILLS" "$PROFILE_SKILLS" "$LOCAL_SKILLS")
+    fi
+
+    for dir in "${dirs[@]}"; do
+        for skill in "$dir"/*; do
+            [[ -f "$skill/SKILL.md" ]] || continue
+            printf '%s\n' "${skill##*/}"
+        done
+    done | LC_ALL=C sort -u
+}
+
 skill_status() {
     local skill count=0
     for skill in "$2"/*; do
@@ -2904,6 +2920,9 @@ main() {
             ;;
         status)
             command_status
+            ;;
+        skills|skill)
+            command_skills
             ;;
         code)
             command_code
