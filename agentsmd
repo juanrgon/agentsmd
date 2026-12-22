@@ -2855,7 +2855,15 @@ EOF
     command_build
     command_install
     install_skills "$plan"
-    printf 'Skills linked for shared, %s and local.\n' "$PROFILE"
+    if [[ "$CONFIG_SHARED_ACTIVE" == 1 ]]; then
+        printf 'Skills linked for shared, %s and local.\n' "$PROFILE"
+    else
+        printf 'Skills linked from files on this computer only.\n'
+        printf '⚠️  No shared repository is connected, so shared skills from GitHub are not here.\n'
+        printf '   To connect one, set these in %s, then run "%s sync" again:\n' "$(display_path "$CONFIG_FILE")" "$PROGRAM_NAME"
+        printf '     [shared]\n     repository = "https://github.com/OWNER/REPO.git"\n'
+        if [[ "$PROFILE" == work ]]; then printf '     allowWork = true\n'; fi
+    fi
     if [[ -f "$SERVICE_PLIST" ]] && command -v launchctl >/dev/null && service_is_loaded &&
        [[ "$(plutil -extract ProgramArguments.1 raw -o - "$SERVICE_PLIST" 2>/dev/null || true)" == "$(service_program_path)" ]]; then
         command_service_install

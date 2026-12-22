@@ -646,6 +646,8 @@ test_sync_work() {
     mkdir -p "$home"
     output="$(printf 'work\nyes\nyes\n' | HOME="$home" "$AGENTSMD" sync)"
     assert_contains "$output" 'Choose a profile'
+    assert_contains "$output" 'No shared repository is connected'
+    [[ "$output" != *'Skills linked for shared'* ]] || fail 'claimed shared skills without a repository'
     [[ -f "$home/AGENTS.local.md" && -f "$home/AGENTS.shared.md" && -L "$home/.codex/AGENTS.md" ]] || fail 'missing work setup'
     printf 'local work note\n' >"$home/AGENTS.local.md"
     output="$(HOME="$home" "$AGENTSMD" sync <<<yes)"
@@ -738,7 +740,8 @@ test_two_repositories() {
         git -C "$layer/seed" commit -qm 'Add skill and update instructions'
         git -C "$layer/seed" push -q
     done
-    printf 'yes\nyes\nyes\n' | HOME="$home" "$AGENTSMD" sync >/dev/null
+    output="$(printf 'yes\nyes\nyes\n' | HOME="$home" "$AGENTSMD" sync)"
+    assert_contains "$output" 'Skills linked for shared, work and local.'
     output="$(cat "$home/AGENTS.md")"
     for layer in both work-layer; do
         assert_contains "$output" "updated $layer"
